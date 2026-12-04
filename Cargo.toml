@@ -3,7 +3,7 @@ name = "xmip-core-transport-ibm-mq"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-ibm-mq"
+repository = "https://github.com/xmip-io/xmip-core-transport-ibm-mq"
 description = "IBM MQ transport: one message on a queue is one Stream — MQCONN, MQOPEN, MQPUT and MQGET on the MQ wire over TCP, against a queue manager or the in-process one this crate carries. A xmip-core-transport technology."
 publish.workspace = true
 
