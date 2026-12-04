@@ -5,26 +5,31 @@
 //! conversation, the request id counting up. The initial data exchange
 //! settles the largest message the two sides will carry, and a put over
 //! that is refused here with MQ's own reason, `MQRC_MSG_TOO_BIG_FOR_Q_MGR`,
-//! before a byte of it is written.
+//! before a byte of it is written. A conversation travels on the socket or
+//! in TLS over it (`wire.rs`), and a user and password, where presented,
+//! go in the user identification record before `MQCONN`
+//! (`security_parameters.rs`).
 
 use std::collections::BTreeMap;
 use std::io::BufReader;
-use std::net::TcpStream;
 use std::time::Duration;
 
 use net::ceiling;
-use transport::error::{Result, TransportError, classify, protocol_error};
-use transport::pool::{Pooled, alive};
-use transport::socket;
+use transport::Login;
+use transport::error::{Result, classify, protocol_error};
+use transport::pool::{Pooled, alive, quiet};
 
 use crate::descriptor::{
     GET_FAIL_IF_QUIESCING, GET_SYNCPOINT, GET_WAIT, InitialData, MQGMO_LENGTH, MessageDescriptor,
     decode_options, encode_get_options, encode_object, encode_put_options, fixed,
 };
+use crate::refusal::{judge, not_authorized, reason_error, unanswered};
+use crate::security_parameters;
 use crate::segment::{
-    ApiHeader, INITIAL_DATA, MQBACK, MQCLOSE, MQCMIT, MQCONN, MQDISC, MQGET, MQOPEN, MQPUT, REPLY,
-    Segment, read_segment, write_segment,
+    ApiHeader, CONNECTION_AUTHENTICATION, INITIAL_DATA, MQBACK, MQCLOSE, MQCMIT, MQCONN, MQDISC,
+    MQGET, MQOPEN, MQPUT, REPLY, Segment, read_segment, write_segment,
 };
+use crate::wire::Wire;
 
 /// The largest message a queue manager carries unless told otherwise:
 /// four mebibytes, `MAXMSGL` as MQ ships it.
@@ -40,10 +45,28 @@ pub const QUEUE_MANAGER_NAME_ERROR: u32 = 2058;
 pub const UNKNOWN_OBJECT: u32 = 2085;
 /// `MQRC_HOBJ_ERROR`.
 pub const HANDLE_ERROR: u32 = 2019;
+/// `MQRC_NOT_AUTHORIZED`.
+pub const NOT_AUTHORIZED: u32 = 2035;
+
+/// What a conversation with a queue manager opens with.
+#[derive(Clone, Copy)]
+pub struct Opening<'a> {
+    /// The queue manager connected to.
+    pub queue_manager: &'a str,
+    /// The server-connection channel connected on.
+    pub channel: &'a str,
+    /// The application connecting, as `MQCONN` names it.
+    pub application: &'a str,
+    /// How long a reply is waited on beyond what a call itself waits.
+    pub timeout: Option<Duration>,
+    /// The user and password the user identification record presents,
+    /// where one is.
+    pub login: Option<&'a Login>,
+}
 
 pub struct Client {
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
+    /// The conversation, read buffered and written through.
+    wire: BufReader<Wire>,
     request: u32,
     max_message: u32,
     queue_manager: String,
@@ -58,47 +81,51 @@ pub struct Client {
 }
 
 impl Client {
-    /// Connect to the queue manager `queue_manager` at `address` on
-    /// `channel`, as application `application`.
+    /// Connect on `wire` as `opening` says: the initial data, the user
+    /// identification record where a login is presented, then `MQCONN`.
     ///
     /// # Errors
-    /// Where the address could not be reached, the initial data was not
-    /// answered, or the queue manager refused the connection.
-    pub fn connect(
-        address: &str,
-        queue_manager: &str,
-        channel: &str,
-        application: &str,
-        timeout: Option<Duration>,
-    ) -> Result<Self> {
-        let stream = socket::connect_tcp(address, timeout)?;
-        let (reader, writer) = socket::split(stream)?;
+    /// Where the initial data was not answered — said for what the channel
+    /// speaks, in the clear or in TLS — or the queue manager refused the
+    /// connection: `2035` said for the login presented, or none.
+    pub fn connect(wire: Wire, opening: &Opening<'_>) -> Result<Self> {
+        let guarded = wire.guarded();
         let mut client = Self {
-            reader,
-            writer,
+            wire: BufReader::new(wire),
             request: 0,
             max_message: DEFAULT_MAX_MESSAGE,
-            queue_manager: queue_manager.to_string(),
+            queue_manager: opening.queue_manager.to_string(),
             held: BTreeMap::new(),
             in_unit: false,
-            timeout,
+            timeout: opening.timeout,
         };
         let mine = InitialData {
             max_message: DEFAULT_MAX_MESSAGE,
-            channel: channel.to_string(),
-            queue_manager: queue_manager.to_string(),
+            channel: opening.channel.to_string(),
+            queue_manager: opening.queue_manager.to_string(),
         };
-        let answer = client.call(INITIAL_DATA, mine.encode())?;
+        let answer = client
+            .call(INITIAL_DATA, mine.encode())
+            .map_err(|failure| unanswered(&failure, guarded))?;
         let theirs = InitialData::decode(&answer.body)?;
         client.max_message = client.max_message.min(theirs.max_message);
+        if let Some(login) = opening.login {
+            client.request += 1;
+            let record = security_parameters::encode(login);
+            let segment = Segment::new(CONNECTION_AUTHENTICATION, 1, client.request, record);
+            write_segment(client.wire.get_mut(), &segment)?;
+        }
         let mut body = ApiHeader::call(0).encode().to_vec();
-        body.extend_from_slice(&fixed(queue_manager, 48));
-        body.extend_from_slice(&fixed(application, 28));
+        body.extend_from_slice(&fixed(opening.queue_manager, 48));
+        body.extend_from_slice(&fixed(opening.application, 28));
         body.extend_from_slice(&application_type().to_be_bytes());
         body.extend_from_slice(&[0u8; 32]);
         body.extend_from_slice(&0u32.to_be_bytes());
         let reply = client.call(MQCONN, body)?;
         let (header, _) = ApiHeader::decode(&reply.body)?;
+        if header.reason == NOT_AUTHORIZED {
+            return Err(not_authorized(opening.login));
+        }
         judge(&header)?;
         Ok(client)
     }
@@ -201,13 +228,15 @@ impl Client {
             self.max_message as usize,
         ));
         let waited = self.timeout.map(|timeout| timeout + wait);
-        self.reader
+        self.wire
             .get_ref()
+            .socket()
             .set_read_timeout(waited)
             .map_err(|e| classify("waiting on a get", &e))?;
         let reply = self.call(MQGET, body);
-        self.reader
+        self.wire
             .get_ref()
+            .socket()
             .set_read_timeout(self.timeout)
             .map_err(|e| classify("waiting on a reply", &e))?;
         let reply = reply?;
@@ -282,8 +311,11 @@ impl Client {
 
     fn call(&mut self, kind: u8, body: Vec<u8>) -> Result<Segment> {
         self.request += 1;
-        write_segment(&mut self.writer, &Segment::new(kind, 1, self.request, body))?;
-        let reply = read_segment(&mut self.reader)?
+        write_segment(
+            self.wire.get_mut(),
+            &Segment::new(kind, 1, self.request, body),
+        )?;
+        let reply = read_segment(&mut self.wire)?
             .ok_or_else(|| protocol_error("the queue manager closed without replying"))?;
         let expected = if kind == INITIAL_DATA {
             kind
@@ -300,58 +332,32 @@ impl Client {
     }
 }
 
-/// `MQAT_WINDOWS_NT` or `MQAT_UNIX`, whichever this build is.
 impl Pooled for Client {
-    /// While the queue manager has not closed the connection.
+    /// While the queue manager has not closed the connection: in TLS, while
+    /// it has sent nothing either, since a queue manager that ends a
+    /// guarded conversation sends its `close_notify` before it closes.
     fn usable(&mut self) -> bool {
-        alive(&self.writer)
+        let wire = self.wire.get_ref();
+        if wire.guarded() {
+            quiet(wire.socket())
+        } else {
+            alive(wire.socket())
+        }
     }
 }
 
+/// `MQAT_WINDOWS_NT` or `MQAT_UNIX`, whichever this build is.
 fn application_type() -> u32 {
     if cfg!(windows) { 11 } else { 6 }
 }
 
-fn judge(header: &ApiHeader) -> Result<()> {
-    if header.completion == 0 {
-        Ok(())
-    } else {
-        Err(reason_error(header.reason, "the queue manager refused"))
-    }
-}
-
-/// What a reason code means to resilience: a queue manager not available,
-/// a broken connection or a full queue will clear; the rest will not.
-#[must_use]
-fn reason_error(reason: u32, context: &str) -> TransportError {
-    let retryable = matches!(reason, 2009 | 2053 | 2059 | 2161 | 2162 | 2195);
-    TransportError {
-        message: format!("{context}: MQRC {reason}"),
-        retryable,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::declaration::DEFAULT_CHANNEL;
-
-    #[test]
-    fn a_reason_is_judged_for_resilience() {
-        assert!(
-            reason_error(2059, "connecting").retryable,
-            "not available yet"
-        );
-        assert!(reason_error(2053, "putting").retryable, "queue full");
-        assert!(!reason_error(UNKNOWN_OBJECT, "opening").retryable);
-        assert!(!reason_error(2035, "opening").retryable, "not authorized");
-        assert!(reason_error(2085, "x").message.contains("MQRC 2085"));
-    }
-
     #[test]
     fn a_queue_manager_that_is_not_there_is_retryable() {
         let address = net::fixture::unheld().to_string();
-        let error = Client::connect(&address, "QM1", DEFAULT_CHANNEL, "xmip", None)
+        let error = crate::protection::Protection::clear()
+            .wire(&address, None)
             .err()
             .expect("refused");
         assert!(error.retryable, "{error}");

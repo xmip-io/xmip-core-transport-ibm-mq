@@ -2,17 +2,24 @@
 //! declaration read through (`declaration.rs`; ADR-0064, amendments
 //! 2026-09-26 and 2026-11-26).
 
-use transport::Configured;
 use transport::destination;
 use transport::error::Result;
+use transport::{Configured, Presenting};
 use xcore::settings::{Read, Settings};
 
-use crate::IbmMqTransport;
-use crate::declaration::{self, DEFAULT_WAIT};
+use crate::declaration::{self, CIPHER_SPEC, DEFAULT_WAIT, USER};
+use crate::{IbmMqTransport, Protection};
 
 impl Configured for IbmMqTransport {
     const SETTINGS: &'static Settings = declaration::SETTINGS;
     const SCHEMES: &'static [&'static str] = declaration::SCHEMES;
+    /// A certificate in the channel's TLS, and a login's password in the
+    /// user identification record (`protection.rs`).
+    const FRAMES: &'static [transport::Frame] =
+        &[transport::Frame::Certificate, transport::Frame::Login];
+    /// The Location's own secret is the password of its `user`, in the
+    /// user identification record.
+    const OWN: &'static [transport::Form] = &[transport::Form::new(transport::Frame::Login, "")];
 
     /// The queue manager and queue settings: the address names only the
     /// listener.
@@ -25,13 +32,52 @@ impl Configured for IbmMqTransport {
     }
 
     fn configured(address: &str, settings: &Read) -> Result<Self> {
+        let channel = settings.text("channel");
+        let user = settings.optional_text(USER.name).map(str::to_string);
+        let protection = guarded(Protection::clear().for_user(user), settings, channel)?;
         Ok(Self::new(
             address,
             settings.text("queue_manager"),
             settings.text("queue"),
         )
-        .on_channel(settings.text("channel"))
-        .waiting(settings.optional_duration("wait").unwrap_or(DEFAULT_WAIT)))
+        .on_channel(channel)
+        .waiting(settings.optional_duration("wait").unwrap_or(DEFAULT_WAIT))
+        .protected(protection))
+    }
+
+    /// The identity the runtime resolved, kept and its secrets read at each
+    /// connection.
+    fn presenting(mut self, presenting: Presenting) -> Result<Self> {
+        self.protection = self.protection.presenting(presenting)?;
+        Ok(self)
+    }
+}
+
+/// `protection` guarded by the `CipherSpec` the Location names, checked for
+/// `tls_name` where it names one and indicating the channel's name unless
+/// `outbound_sni` says the host's; in the clear where it names none.
+#[cfg(feature = "tls")]
+fn guarded(protection: Protection, settings: &Read, channel: &str) -> Result<Protection> {
+    let Some(named) = settings.optional_text(CIPHER_SPEC.name) else {
+        return Ok(protection);
+    };
+    let cipher_spec = crate::cipher_spec::CipherSpec::named(named)?;
+    let native = tls::ClientSettings::native();
+    let checked = match settings.optional_text(transport::TLS_NAME.name) {
+        Some(name) => native.named(name),
+        None => native,
+    };
+    let indicated =
+        settings.optional_text(declaration::OUTBOUND_SNI.name) != Some(declaration::SNI_HOST_NAME);
+    protection.guarded(&cipher_spec, &checked, indicated.then_some(channel))
+}
+
+/// In the clear; a `CipherSpec` refused, since this build carries no TLS.
+#[cfg(not(feature = "tls"))]
+fn guarded(protection: Protection, settings: &Read, _channel: &str) -> Result<Protection> {
+    match settings.optional_text(CIPHER_SPEC.name) {
+        Some(_) => Err(crate::protection::without_tls()),
+        None => Ok(protection),
     }
 }
 
@@ -120,5 +166,37 @@ mod tests {
         near.join().expect("thread").expect("putting");
         assert_eq!(session.queue("ORDERS"), [b"own".to_vec()]);
         assert_eq!(session.queue("INVOICES"), [b"other".to_vec()]);
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_location_names_its_cipher_spec_and_one_weak_or_a_channel_mq_cannot_indicate_is_refused() {
+        let open = |more: &[(String, Given)]| {
+            let mut given = vec![text("queue_manager", "QM1"), text("queue", "ORDERS")];
+            given.extend_from_slice(more);
+            IbmMqTransport::open("mq.example:1414", Applies::Send, &given)
+        };
+        let weak = [text("cipher_spec", "TLS_RSA_WITH_AES_128_GCM_SHA256")];
+        let Err(refused) = open(&weak) else {
+            panic!("RSA key transport is refused");
+        };
+        assert!(refused.message.contains("forward secrecy"), "{refused}");
+        let lowercase = [
+            text("cipher_spec", "ANY_TLS13"),
+            text("channel", "xmip.svrconn"),
+        ];
+        let Err(refused) = open(&lowercase) else {
+            panic!("a channel MQ cannot indicate");
+        };
+        assert!(refused.message.contains("outbound_sni"), "{refused}");
+        let by_host = [
+            lowercase[0].clone(),
+            lowercase[1].clone(),
+            text("outbound_sni", "host_name"),
+        ];
+        let built = open(&by_host).expect("the host indicated");
+        assert!(built.protection.is_guarded());
+        let clear = open(&[]).expect("in the clear");
+        assert!(!clear.protection.is_guarded());
     }
 }

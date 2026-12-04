@@ -20,10 +20,17 @@
 //! accepted or refused it, `MQBACK` puts it back where the cycle failed
 //! ([`unit`]). A Send Location connects, opens for output and puts the
 //! Stream as one datagram. `client.rs` is Xmip's side; `manager.rs` is the queue
-//! manager a test or the System Tests put on loopback. No channel exit, no
-//! user identification record and no TLS are spoken; a queue manager that
-//! demands them refuses the connection with its reason, and this transport
-//! says so.
+//! manager a test or the System Tests put on loopback.
+//!
+//! **Security as the protocol defines it** (ADR-0033, amendment
+//! 2026-12-03; [`protection`]): TLS from the first byte where the channel
+//! names a `CipherSpec`, offering the suites it means alone
+//! ([`cipher_spec`]) and indicating the channel's name; the resolved
+//! identity's certificate when the queue manager asks, and its password in
+//! the user identification record (`MQCSP`); a refusal said in words. The
+//! queue manager here demands what its [`Admission`] is handed. No channel
+//! exit is spoken, nor Advanced Message Security, which waits on a CMS
+//! engine (open problem 52).
 //!
 //! A message got under syncpoint is the queue manager's own claim: no
 //! other getter sees it until it is committed or backed out, so
@@ -47,6 +54,10 @@
 //! among it.
 
 #[cfg(feature = "default")]
+pub mod admission;
+#[cfg(feature = "default")]
+pub mod cipher_spec;
+#[cfg(feature = "default")]
 pub mod client;
 #[cfg(feature = "default")]
 mod configured;
@@ -55,11 +66,23 @@ pub mod declaration;
 #[cfg(feature = "default")]
 pub mod descriptor;
 #[cfg(feature = "default")]
+mod event;
+#[cfg(feature = "default")]
 pub mod manager;
 #[cfg(feature = "default")]
+pub mod protection;
+#[cfg(feature = "default")]
+mod refusal;
+#[cfg(feature = "default")]
+mod security_parameters;
+#[cfg(feature = "default")]
 pub mod segment;
+#[cfg(feature = "tls")]
+mod server_name;
 #[cfg(feature = "default")]
 pub mod unit;
+#[cfg(feature = "default")]
+pub mod wire;
 
 #[cfg(feature = "default")]
 use std::net::TcpListener;
@@ -67,7 +90,9 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 #[cfg(feature = "default")]
-pub use client::{Client, DEFAULT_MAX_MESSAGE};
+pub use admission::{Admission, Admitted};
+#[cfg(feature = "default")]
+pub use client::{Client, DEFAULT_MAX_MESSAGE, Opening};
 #[cfg(feature = "default")]
 use context::property::IBM_MQ_USER_IDENTIFIER;
 #[cfg(feature = "default")]
@@ -76,6 +101,8 @@ use declaration::{DEFAULT_CHANNEL, DEFAULT_WAIT};
 pub use manager::{Event, QueueManager, Session};
 #[cfg(feature = "default")]
 use net::Target;
+#[cfg(feature = "default")]
+pub use protection::Protection;
 #[cfg(feature = "default")]
 use transport::error::{Result, TransportError, protocol_error};
 #[cfg(feature = "default")]
@@ -102,6 +129,8 @@ pub struct IbmMqTransport {
     /// work is settled on: a pool of its own, so no put ever takes the
     /// connection a unit is open on.
     receivers: Pool<Client>,
+    /// What its channel is guarded with and what it presents on it.
+    protection: Protection,
 }
 
 #[cfg(feature = "default")]
@@ -122,7 +151,16 @@ impl IbmMqTransport {
             wait: DEFAULT_WAIT,
             connections: Pool::new(),
             receivers: Pool::new(),
+            protection: Protection::clear(),
         }
+    }
+
+    /// Guarded and presenting as `protection` says, rather than in the
+    /// clear and presenting nothing.
+    #[must_use]
+    pub fn protected(mut self, protection: Protection) -> Self {
+        self.protection = protection;
+        self
     }
 
     /// Wait `wait` on an empty queue in a receive's get, rather than
@@ -148,8 +186,17 @@ impl IbmMqTransport {
         self.connect_to(&self.server, &self.queue_manager)
     }
 
+    /// A connection made now, its secrets read now.
     fn connect_to(&self, server: &str, queue_manager: &str) -> Result<Client> {
-        Client::connect(server, queue_manager, &self.channel, "xmip", self.timeout)
+        let login = self.protection.login()?;
+        let opening = Opening {
+            queue_manager,
+            channel: &self.channel,
+            application: "xmip",
+            timeout: self.timeout,
+            login: login.as_ref(),
+        };
+        Client::connect(self.protection.wire(server, self.timeout)?, &opening)
     }
 
     /// Bind as the queue manager clients connect to, and report the

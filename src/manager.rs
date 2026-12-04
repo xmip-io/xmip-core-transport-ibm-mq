@@ -10,13 +10,14 @@
 //! interval is over, a message put meanwhile through [`Session::putting`]
 //! answering it at once. A get under syncpoint is held in the conversation's
 //! unit of work: `MQCMIT` and `MQDISC` let it go, `MQBACK` and a
-//! connection that breaks put it back at the front of its queue.
-//! Persistence, channels, security exits and clustering are a queue
-//! manager's.
+//! connection that breaks put it back at the front of its queue. What it
+//! demands before it connects a client — TLS, a client certificate, a user
+//! and password — is its [`Admission`]'s. Persistence, channel exits and
+//! clustering are a queue manager's.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::BufReader;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
@@ -25,42 +26,21 @@ use transport::Taken;
 use transport::error::{Result, protocol_error};
 use transport::socket;
 
+use crate::admission::{Admission, Admitted};
 use crate::client::{
-    DEFAULT_MAX_MESSAGE, HANDLE_ERROR, NO_MESSAGE, QUEUE_MANAGER_NAME_ERROR, TOO_BIG,
-    UNKNOWN_OBJECT,
+    DEFAULT_MAX_MESSAGE, HANDLE_ERROR, NO_MESSAGE, NOT_AUTHORIZED, QUEUE_MANAGER_NAME_ERROR,
+    TOO_BIG, UNKNOWN_OBJECT,
 };
 use crate::descriptor::{
     GET_SYNCPOINT, GET_WAIT, InitialData, MQPMO_LENGTH, MessageDescriptor, decode_object,
     decode_options, encode_get_options, fixed, get_options_of, text_of,
 };
+pub use crate::event::Event;
 use crate::segment::{
-    ApiHeader, INITIAL_DATA, MQBACK, MQCLOSE, MQCMIT, MQCONN, MQDISC, MQGET, MQOPEN, MQPUT,
-    Segment, read_segment, write_segment,
+    ApiHeader, CONNECTION_AUTHENTICATION, INITIAL_DATA, MQBACK, MQCLOSE, MQCMIT, MQCONN, MQDISC,
+    MQGET, MQOPEN, MQPUT, Segment, read_segment, write_segment,
 };
-
-/// What the client did, as [`Session::next_event`] reports it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Event {
-    /// The client connected as this queue manager.
-    Connected,
-    /// The client opened this queue.
-    Opened(String),
-    /// The client put one message; here is what it put.
-    Put(Taken),
-    /// The client got from this queue, or found it empty.
-    Got(String),
-    /// The client committed its unit of work: what it got is gone.
-    Committed,
-    /// The client backed out its unit of work, or its connection broke:
-    /// what it got is back on its queue.
-    BackedOut,
-    /// The client closed a handle.
-    Closed,
-    /// The client disconnected.
-    Disconnected,
-    /// The client was refused with this reason.
-    Refused(u32),
-}
+use crate::wire::Wire;
 
 /// A queue manager by name, holding its queues, ready to accept.
 #[derive(Clone, Debug)]
@@ -68,6 +48,7 @@ pub struct QueueManager {
     name: String,
     queues: BTreeMap<String, VecDeque<Vec<u8>>>,
     max_message: u32,
+    admission: Admission,
 }
 
 impl QueueManager {
@@ -77,7 +58,15 @@ impl QueueManager {
             name: name.to_string(),
             queues: BTreeMap::new(),
             max_message: DEFAULT_MAX_MESSAGE,
+            admission: Admission::open(),
         }
+    }
+
+    /// Demanding what `admission` demands before it connects a client.
+    #[must_use]
+    pub fn admitting(mut self, admission: Admission) -> Self {
+        self.admission = admission;
+        self
     }
 
     /// Define `queue`, empty.
@@ -102,16 +91,18 @@ impl QueueManager {
         self
     }
 
-    /// Accept one client on `listener` and answer its initial data.
+    /// Accept one client on `listener`, in TLS where its admission demands
+    /// it, and answer its initial data.
     ///
     /// # Errors
-    /// Where the connection could not be accepted, or the client opened
-    /// with something other than initial data.
+    /// Where the connection could not be accepted, its handshake failed,
+    /// or the client opened with something other than initial data.
     pub fn accept(self, listener: &TcpListener, timeout: Option<Duration>) -> Result<Session> {
         let (stream, _) = socket::accept_tcp(listener, timeout)?;
-        let (mut reader, mut writer) = socket::split(stream)?;
-        let opening = read_segment(&mut reader)?
-            .ok_or_else(|| protocol_error("a client that sent nothing"))?;
+        let (wire, admitted) = self.admission.answer(stream)?;
+        let mut wire = BufReader::new(wire);
+        let opening =
+            read_segment(&mut wire)?.ok_or_else(|| protocol_error("a client that sent nothing"))?;
         if opening.kind != INITIAL_DATA {
             return Err(protocol_error(
                 "a client that did not open with initial data",
@@ -124,7 +115,7 @@ impl QueueManager {
             queue_manager: self.name.clone(),
         };
         write_segment(
-            &mut writer,
+            wire.get_mut(),
             &Segment::new(
                 INITIAL_DATA,
                 opening.conversation,
@@ -137,8 +128,8 @@ impl QueueManager {
             manager: self,
             putting,
             arriving,
-            reader,
-            writer,
+            wire,
+            admitted,
             handles: BTreeMap::new(),
             next_handle: 2,
             next_id: 1,
@@ -154,8 +145,10 @@ pub struct Session {
     /// and what a waiting get waits on.
     putting: Sender<(String, Vec<u8>)>,
     arriving: Receiver<(String, Vec<u8>)>,
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
+    /// The conversation, read buffered and written through.
+    wire: BufReader<Wire>,
+    /// Who the client proved to be.
+    admitted: Admitted,
     handles: BTreeMap<u32, String>,
     next_handle: u32,
     next_id: u32,
@@ -202,11 +195,17 @@ impl Session {
     /// Where the connection broke or the client sent what a queue manager
     /// does not take.
     pub fn next_event(&mut self) -> Result<Option<Event>> {
-        let Some(segment) = read_segment(&mut self.reader)? else {
+        let Some(mut segment) = read_segment(&mut self.wire)? else {
             // A connection that ends with a unit of work open backs it out.
             self.back_out();
             return Ok(None);
         };
+        // A login is answered by MQCONN, which follows it.
+        while segment.kind == CONNECTION_AUTHENTICATION {
+            self.admitted.user = self.manager.admission.identified(&segment.body)?;
+            segment = read_segment(&mut self.wire)?
+                .ok_or_else(|| protocol_error("a client that closed after its login"))?;
+        }
         let (header, rest) = ApiHeader::decode(&segment.body)?;
         let (reply, event) = match segment.kind {
             MQCONN => self.connect(rest),
@@ -235,14 +234,25 @@ impl Session {
             }
             other => return Err(protocol_error(format!("a {other:#04x} segment"))),
         };
-        write_segment(&mut self.writer, &segment.reply(reply))?;
+        write_segment(self.wire.get_mut(), &segment.reply(reply))?;
         Ok(Some(event))
+    }
+
+    /// Who the client proved to be: what its handshake proved, under the
+    /// names the identity gates read, and the user its login was admitted
+    /// as.
+    #[must_use]
+    pub const fn admitted(&self) -> &Admitted {
+        &self.admitted
     }
 
     fn connect(&self, body: &[u8]) -> (Vec<u8>, Event) {
         let asked = body.get(..48).map_or_default(text_of);
         if !asked.is_empty() && asked != self.manager.name {
             return refused(QUEUE_MANAGER_NAME_ERROR, 0);
+        }
+        if !self.manager.admission.admits(&self.admitted) {
+            return refused(NOT_AUTHORIZED, 0);
         }
         let mut reply = ApiHeader::call(0).encode().to_vec();
         reply.extend_from_slice(&fixed(&self.manager.name, 48));

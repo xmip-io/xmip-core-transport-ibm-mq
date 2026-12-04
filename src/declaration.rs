@@ -16,6 +16,54 @@ pub const DEFAULT_CHANNEL: &str = "SYSTEM.DEF.SVRCONN";
 /// heard within it.
 pub const DEFAULT_WAIT: Duration = Duration::from_secs(1);
 
+/// The `CipherSpec` a Location's channel names: TLS from the first byte
+/// (`protection.rs`).
+pub const CIPHER_SPEC: Setting = Setting {
+    name: "cipher_spec",
+    kind: Kind::Text,
+    presence: Presence::Optional,
+    meaning: "The CipherSpec the server-connection channel names (SSLCIPH), as IBM MQ names \
+              it — TLS_AES_256_GCM_SHA384, ECDHE_RSA_AES_128_GCM_SHA256, ANY_TLS13: the \
+              connection speaks TLS from its first byte, offering the suites it means alone. \
+              One without forward secrecy or an AEAD is refused, saying what to name instead. \
+              In the clear when left out.",
+    applies: Applies::Both,
+};
+
+/// The name indicated in TLS is the channel's, as IBM MQ writes it: what
+/// `outbound_sni` is unless told otherwise.
+pub const SNI_CHANNEL: &str = "channel";
+
+/// The name indicated in TLS is the host's.
+pub const SNI_HOST_NAME: &str = "host_name";
+
+/// Which name a guarded connection indicates in TLS (SNI), as IBM MQ's
+/// `OutboundSNI` says.
+pub const OUTBOUND_SNI: Setting = Setting {
+    name: "outbound_sni",
+    kind: Kind::Choice {
+        choices: &[SNI_CHANNEL, SNI_HOST_NAME],
+    },
+    presence: Presence::Default(Fixed::Text(SNI_CHANNEL)),
+    meaning: "The name a connection guarded by a CipherSpec indicates in TLS (SNI): channel, \
+              the channel's as IBM MQ writes it, to2e-qmgr1.chl.mq.ibm.com for TO.QMGR1, so a \
+              queue manager presents the certificate its channel names (CERTLABL); host_name, \
+              the host's, for a queue manager behind something that routes by host name. \
+              IBM MQ's OutboundSNI.",
+    applies: Applies::Both,
+};
+
+/// The user the Location's own secret is the password of.
+pub const USER: Setting = Setting {
+    name: "user",
+    kind: Kind::Text,
+    presence: Presence::Optional,
+    meaning: "The user the user identification record (MQCSP) presents, its password the \
+              secret the Location names; a Party's identity names its own. Presented inside \
+              the channel's TLS alone.",
+    applies: Applies::Both,
+};
+
 /// Every setting a Location takes beyond its address, the queue manager's
 /// listener, host and port: where a Location connects.
 pub const SETTINGS: &Settings = &Settings {
@@ -58,6 +106,10 @@ pub const SETTINGS: &Settings = &Settings {
                       (MQGMO_WAIT); zero answers at once.",
             applies: Applies::Receive,
         },
+        CIPHER_SPEC,
+        transport::TLS_NAME,
+        OUTBOUND_SNI,
+        USER,
     ],
 };
 

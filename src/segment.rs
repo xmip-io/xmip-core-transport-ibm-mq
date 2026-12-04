@@ -28,6 +28,9 @@ pub const MAX_TRANSMISSION: usize = 32_766;
 
 /// Segment types, MQ's own values.
 pub const INITIAL_DATA: u8 = 0x01;
+/// The user identification record, `MQ_TST_CONAUTH_INFO`
+/// (`security_parameters.rs`): sent before `MQCONN`, answered by it.
+pub const CONNECTION_AUTHENTICATION: u8 = 0x0A;
 pub const MQCONN: u8 = 0x81;
 pub const MQDISC: u8 = 0x82;
 pub const MQOPEN: u8 = 0x83;

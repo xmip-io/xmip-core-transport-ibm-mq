@@ -25,8 +25,13 @@ xcore = { workspace = true }
 # The estate's encoding primitives: a message identifier written as hex.
 codec = { workspace = true, optional = true }
 # The most a connection is read for: the ceiling a message's segments are
-# joined under (`net::MAX_BODY`).
+# joined under (`net::MAX_BODY`), and the login a queue manager is offered
+# with the check it is handed (`net::login`).
 net = { workspace = true, optional = true }
+# Optional, and only for `tls`: a channel guarded by a CipherSpec speaks the
+# estate's TLS (ADR-0033), so an edge device that speaks MQ in the clear
+# carries no TLS stack.
+tls = { workspace = true, optional = true }
 
 [features]
 # The code and its declaration: the transport guide's "The declaration",
@@ -34,6 +39,10 @@ net = { workspace = true, optional = true }
 default = ["declaration", "dep:context", "dep:codec", "dep:net"]
 # The declaration alone, with the channel and the wait its defaults name.
 declaration = []
+# A channel guarded by a CipherSpec: TLS from the first byte, a client
+# certificate presented and the user identification record inside it; the
+# technology's code, so the default with it.
+tls = ["default", "dep:tls", "transport/tls"]
 
 # The module's timing program (doc/governance/rust-style.md section 5c): a
 # plain cargo test leaves it out, and the landing runs it after every other
@@ -50,6 +59,9 @@ transport = { workspace = true, features = ["test-support"] }
 # A loopback address no one holds, for what a test wants nothing listening
 # at or binds later (`net::fixture::unheld`).
 net = { workspace = true, features = ["test-support"] }
+# A certificate for the queue manager and one for a client, each signed by
+# its own key (`tls::fixture::signed`), never a production build.
+tls = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true
