@@ -88,35 +88,35 @@ mod tests {
     use crate::declaration::DEFAULT_CHANNEL;
     use std::time::Duration;
     use transport::{Transport, socket};
-    use xcore::settings::{Applies, Given};
+    use xcore::settings::{Applies, given};
 
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
     }
 
-    fn text(name: &str, value: &str) -> (String, Given) {
-        (name.to_string(), Given::Text(value.to_string()))
-    }
-
     #[test]
     fn ibm_mq_declares_its_settings_and_reads_through_them() {
-        assert_eq!(IbmMqTransport::SETTINGS.problems(), Vec::<String>::new());
-        let given = [
-            text("queue_manager", "QM1"),
-            text("queue", "ORDERS"),
-            text("timeout", "15s"),
+        IbmMqTransport::SETTINGS.assert_sound();
+        let receiving = [
+            given("queue_manager", "QM1"),
+            given("queue", "ORDERS"),
+            given("timeout", "15s"),
         ];
         let built =
-            IbmMqTransport::open("mq.example:1414", Applies::Receive, &given).expect("built");
+            IbmMqTransport::open("mq.example:1414", Applies::Receive, &receiving).expect("built");
         assert_eq!(built.queue_manager, "QM1");
         assert_eq!(built.queue, "ORDERS");
         assert_eq!(built.channel, DEFAULT_CHANNEL);
         assert_eq!(built.timeout, Some(secs(15)));
         assert_eq!(built.wait, DEFAULT_WAIT);
-        let given = [given[0].clone(), given[1].clone(), text("wait", "250ms")];
-        let waiting = IbmMqTransport::open("mq.example:1414", Applies::Receive, &given);
+        let waits = [
+            receiving[0].clone(),
+            receiving[1].clone(),
+            given("wait", "250ms"),
+        ];
+        let waiting = IbmMqTransport::open("mq.example:1414", Applies::Receive, &waits);
         assert_eq!(waiting.expect("built").wait, Duration::from_millis(250));
-        let Err(refused) = IbmMqTransport::open("mq.example:1414", Applies::Send, &given[1..2])
+        let Err(refused) = IbmMqTransport::open("mq.example:1414", Applies::Send, &waits[1..2])
         else {
             panic!("a Send Location's queue manager is required");
         };
@@ -125,7 +125,7 @@ mod tests {
             "{}",
             refused.message
         );
-        let Err(refused) = IbmMqTransport::open("mq.example:1414", Applies::Send, &given[..1])
+        let Err(refused) = IbmMqTransport::open("mq.example:1414", Applies::Send, &waits[..1])
         else {
             panic!("a Send Location's queue is required");
         };
@@ -138,9 +138,9 @@ mod tests {
         let location = format!("ibm-mq://{address}");
         let near = std::thread::spawn(move || {
             let given = [
-                text("queue_manager", "QM1"),
-                text("queue", "ORDERS"),
-                text("timeout", "2s"),
+                given("queue_manager", "QM1"),
+                given("queue", "ORDERS"),
+                given("timeout", "2s"),
             ];
             let near = IbmMqTransport::open(&location, Applies::Send, &given)?;
             near.send(IbmMqTransport::own_target(&location), b"own")?;
@@ -171,19 +171,20 @@ mod tests {
     #[cfg(feature = "tls")]
     #[test]
     fn a_location_names_its_cipher_spec_and_one_weak_or_a_channel_mq_cannot_indicate_is_refused() {
+        use xcore::settings::Given;
         let open = |more: &[(String, Given)]| {
-            let mut given = vec![text("queue_manager", "QM1"), text("queue", "ORDERS")];
+            let mut given = vec![given("queue_manager", "QM1"), given("queue", "ORDERS")];
             given.extend_from_slice(more);
             IbmMqTransport::open("mq.example:1414", Applies::Send, &given)
         };
-        let weak = [text("cipher_spec", "TLS_RSA_WITH_AES_128_GCM_SHA256")];
+        let weak = [given("cipher_spec", "TLS_RSA_WITH_AES_128_GCM_SHA256")];
         let Err(refused) = open(&weak) else {
             panic!("RSA key transport is refused");
         };
         assert!(refused.message.contains("forward secrecy"), "{refused}");
         let lowercase = [
-            text("cipher_spec", "ANY_TLS13"),
-            text("channel", "xmip.svrconn"),
+            given("cipher_spec", "ANY_TLS13"),
+            given("channel", "xmip.svrconn"),
         ];
         let Err(refused) = open(&lowercase) else {
             panic!("a channel MQ cannot indicate");
@@ -192,7 +193,7 @@ mod tests {
         let by_host = [
             lowercase[0].clone(),
             lowercase[1].clone(),
-            text("outbound_sni", "host_name"),
+            given("outbound_sni", "host_name"),
         ];
         let built = open(&by_host).expect("the host indicated");
         assert!(built.protection.is_guarded());
