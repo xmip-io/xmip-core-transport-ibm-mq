@@ -138,6 +138,7 @@ impl QueueManager {
     }
 }
 
+#[derive(Debug)]
 pub struct Session {
     manager: QueueManager,
     /// Messages put by another application while this conversation is
@@ -337,11 +338,18 @@ impl Session {
                 Event::Got(queue),
             );
         };
+        // Longer than MQ's length counts: left where it was, and refused.
+        let Ok(length) = u32::try_from(bytes.len()) else {
+            if let Some(held) = self.manager.queues.get_mut(&queue) {
+                held.push_front(bytes);
+            }
+            return refused(TOO_BIG, handle);
+        };
         let mut descriptor = MessageDescriptor::datagram("xmip");
         descriptor.message_id = self.message_id();
         let mut reply = ApiHeader::call(handle).encode().to_vec();
         reply.extend_from_slice(&descriptor.encode());
-        reply.extend_from_slice(&encode_get_options(&queue, options, wait, bytes.len()));
+        reply.extend_from_slice(&encode_get_options(&queue, options, wait, length));
         reply.extend_from_slice(&bytes);
         if options & GET_SYNCPOINT != 0 {
             self.unit.push((queue.clone(), bytes));

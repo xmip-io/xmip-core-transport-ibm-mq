@@ -49,7 +49,7 @@ pub const HANDLE_ERROR: u32 = 2019;
 pub const NOT_AUTHORIZED: u32 = 2035;
 
 /// What a conversation with a queue manager opens with.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Opening<'a> {
     /// The queue manager connected to.
     pub queue_manager: &'a str,
@@ -64,6 +64,7 @@ pub struct Opening<'a> {
     pub login: Option<&'a Login>,
 }
 
+#[derive(Debug)]
 pub struct Client {
     /// The conversation, read buffered and written through.
     wire: BufReader<Wire>,
@@ -111,7 +112,7 @@ impl Client {
         client.max_message = client.max_message.min(theirs.max_message);
         if let Some(login) = opening.login {
             client.request += 1;
-            let record = security_parameters::encode(login);
+            let record = security_parameters::encode(login)?;
             let segment = Segment::new(CONNECTION_AUTHENTICATION, 1, client.request, record);
             write_segment(client.wire.get_mut(), &segment)?;
         }
@@ -179,15 +180,18 @@ impl Client {
     /// Where the message is over what was agreed, or the queue manager
     /// refused.
     pub fn put(&mut self, handle: u32, bytes: &[u8], key: Option<&str>) -> Result<[u8; 24]> {
+        let too_big = |message: &str| reason_error(TOO_BIG, message);
         ceiling::within(
             bytes.len(),
             self.max_message as usize,
             "the queue manager carries",
         )
-        .map_err(|refused| reason_error(TOO_BIG, &refused.message))?;
+        .map_err(|refused| too_big(&refused.message))?;
+        // Under a u32 ceiling, so the length the options carry holds it.
+        let length = u32::try_from(bytes.len()).map_err(|over| too_big(&over.to_string()))?;
         let mut body = ApiHeader::call(handle).encode().to_vec();
         body.extend_from_slice(&MessageDescriptor::datagram("xmip").keyed(key).encode());
-        body.extend_from_slice(&encode_put_options("", bytes.len()));
+        body.extend_from_slice(&encode_put_options("", length));
         body.extend_from_slice(bytes);
         let reply = self.call(MQPUT, body)?;
         let (header, rest) = ApiHeader::decode(&reply.body)?;
@@ -219,14 +223,12 @@ impl Client {
         if !wait.is_zero() {
             options |= GET_WAIT;
         }
-        // MQ's wait interval is a signed 32-bit count of milliseconds.
-        let interval = u32::try_from(wait.as_millis().min(i32::MAX as u128)).unwrap_or(0);
-        body.extend_from_slice(&encode_get_options(
-            "",
-            options,
-            interval,
-            self.max_message as usize,
-        ));
+        // MQ's wait interval is a signed 32-bit count of milliseconds: a
+        // longer wait is the longest it counts.
+        let interval = i32::try_from(wait.as_millis())
+            .unwrap_or(i32::MAX)
+            .unsigned_abs();
+        body.extend_from_slice(&encode_get_options("", options, interval, self.max_message));
         let waited = self.timeout.map(|timeout| timeout + wait);
         self.wire
             .get_ref()
@@ -358,8 +360,7 @@ mod tests {
         let address = net::fixture::unheld().to_string();
         let error = crate::protection::Protection::clear()
             .wire(&address, None)
-            .err()
-            .expect("refused");
+            .expect_err("refused");
         assert!(error.retryable, "{error}");
     }
 }

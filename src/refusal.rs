@@ -15,11 +15,7 @@ use crate::segment::ApiHeader;
 ///
 /// Where the call did not complete: its reason code.
 pub fn judge(header: &ApiHeader) -> Result<()> {
-    if header.completion == 0 {
-        Ok(())
-    } else {
-        Err(reason_error(header.reason, "the queue manager refused"))
-    }
+    (header.completion == 0).ok_or_else(|| reason_error(header.reason, "the queue manager refused"))
 }
 
 /// What a reason code means to resilience: a queue manager not available,

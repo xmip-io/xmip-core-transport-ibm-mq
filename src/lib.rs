@@ -113,7 +113,7 @@ use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
 use transport::{ArrivalIdentity, Arrived, Configured, Directions, Pool, Taken, Transport, socket};
 
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct IbmMqTransport {
     server: String,
     queue_manager: String,

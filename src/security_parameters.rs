@@ -28,20 +28,28 @@ const USER_AND_PASSWORD: u32 = 1;
 const FIXED: usize = 24;
 
 /// The record presenting `login`.
-#[must_use]
-pub fn encode(login: &Login) -> Vec<u8> {
+///
+/// # Errors
+///
+/// Where the user or the password is longer than the record's lengths count.
+pub fn encode(login: &Login) -> Result<Vec<u8>> {
     let (user, password) = (login.user.as_bytes(), login.password.as_bytes());
-    let length = |bytes: &[u8]| u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_be_bytes();
+    let length = |bytes: &[u8], what: &str| {
+        u32::try_from(bytes.len())
+            .map(u32::to_be_bytes)
+            .map_err(|_| protocol_error(format!("{what} longer than the record counts")))
+    };
+    let (user_length, password_length) = (length(user, "a user")?, length(password, "a password")?);
     let mut out = Vec::with_capacity(FIXED + user.len() + password.len());
     out.extend_from_slice(EYECATCHER);
     out.extend_from_slice(&USER_AND_PASSWORD.to_be_bytes());
-    out.extend_from_slice(&length(user));
-    out.extend_from_slice(&length(password));
-    out.extend_from_slice(&length(user));
-    out.extend_from_slice(&length(password));
+    out.extend_from_slice(&user_length);
+    out.extend_from_slice(&password_length);
+    out.extend_from_slice(&user_length);
+    out.extend_from_slice(&password_length);
     out.extend_from_slice(user);
     out.extend_from_slice(password);
-    out
+    Ok(out)
 }
 
 /// The user and password `body` presents, as a queue manager reads them:
@@ -81,7 +89,7 @@ mod tests {
     #[test]
     fn a_user_and_password_round_trip_and_a_short_record_is_refused() {
         let login = Login::new("xmip", "drawn-0123");
-        let record = encode(&login);
+        let record = encode(&login).expect("encode");
         assert_eq!(&record[..4], b"CAUT");
         assert_eq!(record.len(), FIXED + 4 + 10);
         let offered = decode(&record).expect("read");

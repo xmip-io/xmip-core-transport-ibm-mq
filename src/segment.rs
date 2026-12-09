@@ -158,13 +158,13 @@ pub fn write_segment(writer: &mut impl Write, segment: &Segment) -> Result<()> {
         if n + 1 == pieces {
             flags |= LAST;
         }
+        // Under the transmission size, so the length the header carries
+        // holds it.
+        let length = u32::try_from(TSHM_LENGTH + piece.len())
+            .map_err(|_| protocol_error("a segment longer than its header counts"))?;
         let mut out = Vec::with_capacity(TSHM_LENGTH + piece.len());
         out.extend_from_slice(b"TSHM");
-        out.extend_from_slice(
-            &u32::try_from(TSHM_LENGTH + piece.len())
-                .unwrap_or(u32::MAX)
-                .to_be_bytes(),
-        );
+        out.extend_from_slice(&length.to_be_bytes());
         out.extend_from_slice(&segment.conversation.to_be_bytes());
         out.extend_from_slice(&segment.request.to_be_bytes());
         out.push(1);

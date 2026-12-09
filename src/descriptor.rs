@@ -62,14 +62,13 @@ fn field(bytes: &[u8], at: usize, width: usize) -> Result<&[u8]> {
 }
 
 fn eyecatcher(bytes: &[u8], expected: [u8; 4], length: usize) -> Result<()> {
-    if bytes.len() < length || bytes[0..4] != expected {
-        return Err(protocol_error(format!(
+    (bytes.len() >= length && bytes.starts_with(&expected)).ok_or_else(|| {
+        protocol_error(format!(
             "not {:?}: {:?}",
             String::from_utf8_lossy(&expected),
             String::from_utf8_lossy(&bytes[..bytes.len().min(4)])
-        )));
-    }
-    Ok(())
+        ))
+    })
 }
 
 /// The `MsgId` a keyed put carries: a UUID's sixteen octets, then eight
@@ -185,7 +184,7 @@ impl MessageDescriptor {
 /// The put message options, `MQPMO` version 1, and the data length that
 /// follows them on the wire.
 #[must_use]
-pub fn encode_put_options(resolved_queue: &str, data_length: usize) -> Vec<u8> {
+pub fn encode_put_options(resolved_queue: &str, data_length: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(MQPMO_LENGTH + 4);
     out.extend_from_slice(b"PMO ");
     out.extend_from_slice(&1u32.to_be_bytes());
@@ -195,7 +194,7 @@ pub fn encode_put_options(resolved_queue: &str, data_length: usize) -> Vec<u8> {
     }
     out.extend_from_slice(&fixed(resolved_queue, 48));
     out.extend_from_slice(&fixed("", 48));
-    out.extend_from_slice(&u32::try_from(data_length).unwrap_or(u32::MAX).to_be_bytes());
+    out.extend_from_slice(&data_length.to_be_bytes());
     out
 }
 
@@ -207,7 +206,7 @@ pub fn encode_get_options(
     resolved_queue: &str,
     options: u32,
     wait: u32,
-    buffer_length: usize,
+    buffer_length: u32,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(MQGMO_LENGTH + 4);
     out.extend_from_slice(b"GMO ");
@@ -217,11 +216,7 @@ pub fn encode_get_options(
     out.extend_from_slice(&0u32.to_be_bytes());
     out.extend_from_slice(&0u32.to_be_bytes());
     out.extend_from_slice(&fixed(resolved_queue, 48));
-    out.extend_from_slice(
-        &u32::try_from(buffer_length)
-            .unwrap_or(u32::MAX)
-            .to_be_bytes(),
-    );
+    out.extend_from_slice(&buffer_length.to_be_bytes());
     out
 }
 

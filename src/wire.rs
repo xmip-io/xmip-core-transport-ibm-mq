@@ -8,6 +8,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 
 /// A connection to or from a queue manager.
+#[derive(Debug)]
 pub enum Wire {
     /// In the clear: a channel that names no `CipherSpec`.
     Plain(TcpStream),
