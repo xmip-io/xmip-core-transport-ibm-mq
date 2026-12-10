@@ -53,31 +53,36 @@ impl Configured for IbmMqTransport {
     }
 }
 
-/// `protection` guarded by the `CipherSpec` the Location names, checked for
-/// `tls_name` where it names one and indicating the channel's name unless
-/// `outbound_sni` says the host's; in the clear where it names none.
-#[cfg(feature = "tls")]
-fn guarded(protection: Protection, settings: &Read, channel: &str) -> Result<Protection> {
-    let Some(named) = settings.optional_text(CIPHER_SPEC.name) else {
-        return Ok(protection);
-    };
-    let cipher_spec = crate::cipher_spec::CipherSpec::named(named)?;
-    let native = tls::ClientSettings::native();
-    let checked = match settings.optional_text(transport::TLS_NAME.name) {
-        Some(name) => native.named(name),
-        None => native,
-    };
-    let indicated =
-        settings.optional_text(declaration::OUTBOUND_SNI.name) != Some(declaration::SNI_HOST_NAME);
-    protection.guarded(&cipher_spec, &checked, indicated.then_some(channel))
-}
-
-/// In the clear; a `CipherSpec` refused, since this build carries no TLS.
-#[cfg(not(feature = "tls"))]
-fn guarded(protection: Protection, settings: &Read, _channel: &str) -> Result<Protection> {
-    match settings.optional_text(CIPHER_SPEC.name) {
-        Some(_) => Err(crate::protection::without_tls()),
-        None => Ok(protection),
+cfg_select! {
+    feature = "tls" => {
+        /// `protection` guarded by the `CipherSpec` the Location names,
+        /// checked for `tls_name` where it names one and indicating the
+        /// channel's name unless `outbound_sni` says the host's; in the
+        /// clear where it names none.
+        fn guarded(protection: Protection, settings: &Read, channel: &str) -> Result<Protection> {
+            let Some(named) = settings.optional_text(CIPHER_SPEC.name) else {
+                return Ok(protection);
+            };
+            let cipher_spec = crate::cipher_spec::CipherSpec::named(named)?;
+            let native = tls::ClientSettings::native();
+            let checked = match settings.optional_text(transport::TLS_NAME.name) {
+                Some(name) => native.named(name),
+                None => native,
+            };
+            let sni = settings.optional_text(declaration::OUTBOUND_SNI.name);
+            let indicated = sni != Some(declaration::SNI_HOST_NAME);
+            protection.guarded(&cipher_spec, &checked, indicated.then_some(channel))
+        }
+    }
+    _ => {
+        /// In the clear; a `CipherSpec` refused, since this build carries
+        /// no TLS.
+        fn guarded(protection: Protection, settings: &Read, _channel: &str) -> Result<Protection> {
+            match settings.optional_text(CIPHER_SPEC.name) {
+                Some(_) => Err(crate::protection::without_tls()),
+                None => Ok(protection),
+            }
+        }
     }
 }
 

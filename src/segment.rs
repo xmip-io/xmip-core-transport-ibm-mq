@@ -17,7 +17,7 @@ use std::io::{Read, Write};
 
 use net::MAX_BODY;
 use net::ceiling;
-use transport::error::{Result, classify, protocol_error};
+use transport::error::{Result, TransportError, classify, protocol_error};
 
 /// The transmission segment header's length: `TSHM`.
 const TSHM_LENGTH: usize = 36;
@@ -123,48 +123,52 @@ impl ApiHeader {
     /// # Errors
     /// Where the body is shorter than a header.
     pub fn decode(body: &[u8]) -> Result<(Self, &[u8])> {
-        if body.len() < API_LENGTH {
-            return Err(protocol_error("a segment too short for an API header"));
-        }
+        let (head, rest) = body
+            .split_at_checked(API_LENGTH)
+            .ok_or_else(|| protocol_error("a segment too short for an API header"))?;
         Ok((
             Self {
-                reply_length: be32(&body[0..4]),
-                completion: be32(&body[4..8]),
-                reason: be32(&body[8..12]),
-                handle: be32(&body[12..16]),
+                reply_length: be32_at(head, 0)?,
+                completion: be32_at(head, 4)?,
+                reason: be32_at(head, 8)?,
+                handle: be32_at(head, 12)?,
             },
-            &body[API_LENGTH..],
+            rest,
         ))
     }
 }
+
+/// What one transmission carries of a segment's body after its header.
+const ROOM: usize = MAX_TRANSMISSION - TSHM_LENGTH;
 
 /// Write `segment`, cut across as many transmissions as its body needs.
 ///
 /// # Errors
 /// Where the connection could not be written.
 pub fn write_segment(writer: &mut impl Write, segment: &Segment) -> Result<()> {
-    let room = MAX_TRANSMISSION - TSHM_LENGTH;
-    let pieces = segment.body.len().div_ceil(room).max(1);
-    for (n, piece) in segment
+    let mut pieces = segment
         .body
-        .chunks(room)
+        .chunks(ROOM)
         .chain(std::iter::once(&[][..]).take(usize::from(segment.body.is_empty())))
         .enumerate()
-    {
+        .peekable();
+    while let Some((n, piece)) = pieces.next() {
         let mut flags = 0;
         if n == 0 {
             flags |= FIRST;
         }
-        if n + 1 == pieces {
+        if pieces.peek().is_none() {
             flags |= LAST;
         }
-        let mut out = Vec::with_capacity(TSHM_LENGTH + piece.len());
+        // Under the transmission size, so the length the header carries
+        // holds it.
+        let (total, length) = TSHM_LENGTH
+            .checked_add(piece.len())
+            .and_then(|total| Some((total, u32::try_from(total).ok()?)))
+            .ok_or_else(|| protocol_error("a segment longer than its header counts"))?;
+        let mut out = Vec::with_capacity(total);
         out.extend_from_slice(b"TSHM");
-        out.extend_from_slice(
-            &u32::try_from(TSHM_LENGTH + piece.len())
-                .unwrap_or(u32::MAX)
-                .to_be_bytes(),
-        );
+        out.extend_from_slice(&length.to_be_bytes());
         out.extend_from_slice(&segment.conversation.to_be_bytes());
         out.extend_from_slice(&segment.request.to_be_bytes());
         out.push(1);
@@ -207,50 +211,65 @@ pub fn read_segment(reader: &mut impl Read) -> Result<Option<Segment>> {
                 String::from_utf8_lossy(&head[0..4])
             )));
         }
-        let length = be32(&head[4..8]) as usize;
-        if !(TSHM_LENGTH..=MAX_TRANSMISSION).contains(&length) {
+        let length = be32_at(&head, 4)? as usize;
+        // What follows the header: none where the length says less than the
+        // header itself.
+        let Some(after) = length
+            .checked_sub(TSHM_LENGTH)
+            .filter(|_| length <= MAX_TRANSMISSION)
+        else {
             return Err(protocol_error(format!("a segment of {length} bytes")));
-        }
+        };
         if head[16] != 1 {
             return Err(protocol_error(
                 "a little-endian segment, which this reader does not take",
             ));
         }
-        let mut piece = vec![0u8; length - TSHM_LENGTH];
+        let mut piece = vec![0u8; after];
         reader
             .read_exact(&mut piece)
             .map_err(|e| classify("reading a segment", &e))?;
         let flags = head[18];
-        let segment = whole.get_or_insert_with(|| {
-            Segment::new(
-                head[17],
-                be32(&head[8..12]),
-                be32(&head[12..16]),
-                Vec::new(),
-            )
-        });
-        ceiling::within(
-            segment.body.len() + piece.len(),
-            MAX_BODY,
-            "Xmip puts together in one message",
-        )?;
-        segment.body.extend_from_slice(&piece);
+        if let Some(segment) = whole.as_mut() {
+            // A ceiling: a sum past usize is past MAX_BODY as well.
+            ceiling::within(
+                segment.body.len().saturating_add(piece.len()),
+                MAX_BODY,
+                "Xmip puts together in one message",
+            )?;
+            segment.body.extend_from_slice(&piece);
+        } else {
+            // The first piece is the body begun, moved rather than copied.
+            let (conversation, request) = (be32_at(&head, 8)?, be32_at(&head, 12)?);
+            whole = Some(Segment::new(head[17], conversation, request, piece));
+        }
         if flags & LAST != 0 {
             return Ok(whole);
         }
     }
 }
 
-/// A big-endian integer from exactly four bytes.
-#[must_use]
-pub fn be32(bytes: &[u8]) -> u32 {
-    let mut out = [0u8; 4];
-    out.copy_from_slice(&bytes[..4]);
-    u32::from_be_bytes(out)
+/// The big-endian integer of the four bytes at `at`.
+///
+/// # Errors
+/// Where `bytes` ends before them.
+pub fn be32_at(bytes: &[u8], at: usize) -> Result<u32> {
+    bytes
+        .get(at..)
+        .and_then(<[u8]>::first_chunk::<4>)
+        .map(|word| u32::from_be_bytes(*word))
+        .ok_or_else(|| cut_short(at))
+}
+
+/// The refusal of a structure that ends before byte `at`.
+pub(crate) fn cut_short(at: usize) -> TransportError {
+    protocol_error(format!("a structure cut short at byte {at}"))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -283,7 +302,7 @@ mod tests {
         let (back, rest) = ApiHeader::decode(&body).expect("decoding");
         assert_eq!(back, header);
         assert_eq!(rest, b"rest");
-        assert!(ApiHeader::decode(b"short").is_err());
+        assert_matches!(ApiHeader::decode(b"short"), Err(_));
         let header = b"TSH \0\0\0\x24............................";
         let error = read_segment(&mut &header[..]).expect_err("TSH");
         assert!(!error.retryable);

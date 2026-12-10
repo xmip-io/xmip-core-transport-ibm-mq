@@ -2,6 +2,8 @@
 //! for resilience, `2035` said for the login presented or none, and initial
 //! data unanswered said for what the channel speaks.
 
+use std::borrow::Cow;
+
 use transport::Login;
 use transport::error::{Result, TransportError};
 
@@ -14,18 +16,14 @@ use crate::segment::ApiHeader;
 /// # Errors
 ///
 /// Where the call did not complete: its reason code.
-pub fn judge(header: &ApiHeader) -> Result<()> {
-    if header.completion == 0 {
-        Ok(())
-    } else {
-        Err(reason_error(header.reason, "the queue manager refused"))
-    }
+pub(crate) fn judge(header: &ApiHeader) -> Result<()> {
+    (header.completion == 0).ok_or_else(|| reason_error(header.reason, "the queue manager refused"))
 }
 
 /// What a reason code means to resilience: a queue manager not available,
 /// a broken connection or a full queue will clear; the rest will not.
 #[must_use]
-pub fn reason_error(reason: u32, context: &str) -> TransportError {
+pub(crate) fn reason_error(reason: u32, context: &str) -> TransportError {
     let retryable = matches!(reason, 2009 | 2053 | 2059 | 2161 | 2162 | 2195);
     TransportError {
         message: format!("{context}: MQRC {reason}"),
@@ -37,18 +35,19 @@ pub fn reason_error(reason: u32, context: &str) -> TransportError {
 /// manager whose channel names a `CipherSpec` hangs up on a client in the
 /// clear, and one in the clear, or naming another, ends a client's TLS.
 #[must_use]
-pub fn unanswered(failure: &TransportError, guarded: bool) -> TransportError {
+pub(crate) fn unanswered(failure: &TransportError, guarded: bool) -> TransportError {
     let said = if guarded {
-        "the queue manager did not take this Location's TLS: its channel names another \
-         CipherSpec (SSLCIPH) or none, or it refused the certificate presented, or demanded one \
-         where none was"
-            .to_string()
+        Cow::Borrowed(
+            "the queue manager did not take this Location's TLS: its channel names another \
+             CipherSpec (SSLCIPH) or none, or it refused the certificate presented, or demanded \
+             one where none was",
+        )
     } else {
-        format!(
+        Cow::Owned(format!(
             "the queue manager did not answer in the clear: where its channel names a \
              CipherSpec (SSLCIPH), the Location names the same in \"{}\"",
             CIPHER_SPEC.name
-        )
+        ))
     };
     TransportError {
         message: format!("{said} ({})", failure.message),
@@ -58,19 +57,18 @@ pub fn unanswered(failure: &TransportError, guarded: bool) -> TransportError {
 
 /// `2035` at `MQCONN`, said for the login presented, or that none was.
 #[must_use]
-pub fn not_authorized(login: Option<&Login>) -> TransportError {
-    let said = login.map_or_else(
-        || {
+pub(crate) fn not_authorized(login: Option<&Login>) -> TransportError {
+    let said = login.map_or(
+        Cow::Borrowed(
             "the queue manager did not authorize the connection: it demands a user and password \
-             (MQCSP), which this Location presents none of, or refuses its certificate"
-                .to_string()
-        },
+             (MQCSP), which this Location presents none of, or refuses its certificate",
+        ),
         |login| {
-            format!(
+            Cow::Owned(format!(
                 "the queue manager refused the user '{}' and the password presented in the user \
                  identification record (MQCSP)",
                 login.user
-            )
+            ))
         },
     );
     reason_error(NOT_AUTHORIZED, &said)

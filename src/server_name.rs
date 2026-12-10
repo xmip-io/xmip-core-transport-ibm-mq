@@ -28,8 +28,8 @@ const CHANNELS: &str = ".chl.mq.ibm.com";
 ///
 /// Permanent, in words: an empty channel, or one whose name would end its
 /// label in a hyphen.
-pub fn of_channel(channel: &str) -> Result<String> {
-    let mut written = String::with_capacity(channel.len() * 3 + CHANNELS.len());
+pub(crate) fn of_channel(channel: &str) -> Result<String> {
+    let mut written = String::new();
     for character in channel.chars() {
         match character {
             'A'..='Z' => written.push(character.to_ascii_lowercase()),
@@ -37,7 +37,9 @@ pub fn of_channel(channel: &str) -> Result<String> {
             other => {
                 let mut bytes = [0u8; 4];
                 for byte in other.encode_utf8(&mut bytes).bytes() {
-                    written.push_str(&codec::hex::encode(&[byte]));
+                    // Two lowercase hexadecimal digits, written in place.
+                    written.extend(char::from_digit(u32::from(byte / 16), 16));
+                    written.extend(char::from_digit(u32::from(byte % 16), 16));
                     written.push('-');
                 }
             }
@@ -57,6 +59,8 @@ pub fn of_channel(channel: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -85,6 +89,6 @@ mod tests {
         assert!(!refused.retryable);
         assert!(refused.message.contains("no host name"), "{refused}");
         assert!(refused.message.contains("host_name"), "{refused}");
-        assert!(of_channel("").is_err(), "no channel");
+        assert_matches!(of_channel(""), Err(_), "no channel");
     }
 }

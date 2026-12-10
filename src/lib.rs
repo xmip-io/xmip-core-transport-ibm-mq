@@ -1,4 +1,8 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that arrive as messages on an IBM MQ queue. One message is one
 //! Stream.
@@ -46,8 +50,9 @@
 //! for the configured queue — what a Send Location names, its address being
 //! the listener alone (`configured.rs`, ADR-0064, amendment 2026-11-10).
 //!
-//! The transport is its own far end (ADR-0051): [`Loopback`] stands the
-//! queue manager up at the server address and takes the one put.
+//! The transport is its own far end (ADR-0051, `loopback.rs`):
+//! [`Loopback`](transport::loopback::Loopback) stands the queue manager up
+//! at the server address and takes the one put.
 //!
 //! **Built with its `declaration` feature alone** the crate is
 //! [`declaration`], the channel and the wait it takes unless told otherwise
@@ -67,6 +72,8 @@ pub mod declaration;
 pub mod descriptor;
 #[cfg(feature = "default")]
 mod event;
+#[cfg(feature = "default")]
+mod loopback;
 #[cfg(feature = "default")]
 pub mod manager;
 #[cfg(feature = "default")]
@@ -104,16 +111,12 @@ use net::Target;
 #[cfg(feature = "default")]
 pub use protection::Protection;
 #[cfg(feature = "default")]
-use transport::error::{Result, TransportError, protocol_error};
+use transport::error::{Result, TransportError};
 #[cfg(feature = "default")]
-use transport::listening::{Accepting, Listening};
-#[cfg(feature = "default")]
-use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
-#[cfg(feature = "default")]
-use transport::{ArrivalIdentity, Arrived, Configured, Directions, Pool, Taken, Transport, socket};
+use transport::{Arrived, Configured, Directions, Pool, Transport, socket};
 
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct IbmMqTransport {
     server: String,
     queue_manager: String,
@@ -343,64 +346,12 @@ impl IbmMqTransport {
     }
 }
 
-#[cfg(feature = "default")]
-impl IbmMqTransport {
-    /// Both ends on this machine: the queue manager stands up on an
-    /// ephemeral local port with one queue, the loopback timeout on both
-    /// sides.
-    #[must_use]
-    pub fn loopback() -> Self {
-        Self::new("127.0.0.1:0", "QM1", "ORDERS").timing_out_after(LOOPBACK_TIMEOUT)
-    }
-}
-
-#[cfg(feature = "default")]
-impl Accepting for IbmMqTransport {
-    fn take_one(self, listener: &TcpListener) -> Result<Taken> {
-        let mut session = self.accept_one(listener, &[])?;
-        let put = session
-            .next_put()?
-            .ok_or_else(|| protocol_error("connected, but nothing was put"))?;
-        // The client's send is not over until its close and disconnect are
-        // answered; a queue manager that hangs up after the put aborts them.
-        while session.next_event()?.is_some() {}
-        Ok(put)
-    }
-}
-
-#[cfg(feature = "default")]
-impl Loopback for IbmMqTransport {
-    fn arrival_identity(&self) -> ArrivalIdentity {
-        ArrivalIdentity::Unnamed(
-            "the queue manager delivers it: its UserIdentifier says who put it",
-        )
-    }
-
-    /// `MAXMSGL` as MQ ships it: four mebibytes, what the two sides agree
-    /// on when neither says otherwise.
-    fn ceiling(&self) -> Option<usize> {
-        Some(DEFAULT_MAX_MESSAGE as usize)
-    }
-
-    fn far_end(&self) -> Result<Box<dyn FarEnd>> {
-        Ok(Box::new(Listening::new(self.clone(), self.bind()?)))
-    }
-
-    fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
-        let near = Self::new(address, &self.queue_manager, &self.queue).on_channel(&self.channel);
-        match self.timeout {
-            Some(timeout) => near.timing_out_after(timeout),
-            None => near,
-        }
-        .send(&self.queue, payload)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::assert_matches;
     use transport::arrived::next_arrival;
+    use transport::loopback::Loopback;
     use transport::payload::edge_payloads;
 
     fn secs(n: u64) -> Duration {
@@ -444,7 +395,7 @@ mod tests {
         assert_eq!(second.bytes, long, "a mebibyte across segments");
         let third = session.next_put().expect("put").expect("one");
         assert_eq!(third.bytes, [] as [u8; 0]);
-        assert!(session.next_put().expect("closed").is_none());
+        assert_matches!(session.next_put(), Ok(None), "closed");
         let opened = sender.join().expect("thread").expect("sending");
         assert_eq!(opened, 1);
         assert_eq!(session.queue("ORDERS").len(), 3);
@@ -689,13 +640,11 @@ mod tests {
         let far_end = IbmMqTransport::new("127.0.0.1:0", "QM1", "ORDERS").timing_out_after(secs(2));
         let (listener, address) = far_end.bind().expect("binding");
         let sender = std::thread::spawn(move || {
-            let near = IbmMqTransport::new(address.clone(), "QM1", "ORDERS")
+            let near = IbmMqTransport::new(address, "QM1", "ORDERS")
                 .timing_out_after(secs(2))
                 .waiting(Duration::ZERO);
             let wrong = near.send("QM9/ORDERS", b"x");
             let unknown = near.send("NOWHERE", b"x");
-            let big = QueueManager::new("QM1");
-            drop(big);
             let mut client = near.connect()?;
             let handle = client.open("ORDERS", descriptor::OPEN_OUTPUT)?;
             let too_big = client.put(handle, &[0u8; 101], None);
@@ -766,7 +715,7 @@ mod tests {
             arrived.origin_uri
         );
         assert_eq!(mq.name(), "ibm-mq");
-        assert!(mq.refuses(&[0, 0xff]).is_none(), "bytes are bytes");
+        assert_matches!(mq.refuses(&[0, 0xff]), None, "bytes are bytes");
     }
 
     #[test]

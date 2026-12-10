@@ -138,6 +138,7 @@ impl QueueManager {
     }
 }
 
+#[derive(Debug)]
 pub struct Session {
     manager: QueueManager,
     /// Messages put by another application while this conversation is
@@ -255,7 +256,7 @@ impl Session {
             return refused(NOT_AUTHORIZED, 0);
         }
         let mut reply = ApiHeader::call(0).encode().to_vec();
-        reply.extend_from_slice(&fixed(&self.manager.name, 48));
+        reply.extend(fixed(&self.manager.name, 48));
         reply.extend_from_slice(body.get(48..).unwrap_or_default());
         (reply, Event::Connected)
     }
@@ -268,7 +269,7 @@ impl Session {
             return refused(UNKNOWN_OBJECT, 0);
         }
         let handle = self.next_handle;
-        self.next_handle += 1;
+        self.next_handle = self.next_handle.wrapping_add(1);
         self.handles.insert(handle, queue.clone());
         let mut reply = ApiHeader::call(handle).encode().to_vec();
         reply.extend_from_slice(body);
@@ -282,18 +283,19 @@ impl Session {
         let Ok((mut descriptor, rest)) = MessageDescriptor::decode(body) else {
             return refused(HANDLE_ERROR, handle);
         };
-        let Ok((length, data)) = decode_options(rest, b"PMO ", MQPMO_LENGTH) else {
+        let Ok((length, data)) = decode_options(rest, *b"PMO ", MQPMO_LENGTH) else {
             return refused(HANDLE_ERROR, handle);
         };
-        if length > self.manager.max_message as usize || data.len() < length {
+        let carried = length <= self.manager.max_message as usize;
+        let Some(data) = data.get(..length).filter(|_| carried) else {
             return refused(TOO_BIG, handle);
-        }
+        };
         // A put's own id is kept, as a queue manager keeps it without
         // MQPMO_NEW_MSG_ID; one assigned where it named none.
         if descriptor.message_id == [0; 24] {
             descriptor.message_id = self.message_id();
         }
-        let bytes = data[..length].to_vec();
+        let bytes = data.to_vec();
         if let Some(held) = self.manager.queues.get_mut(&queue) {
             held.push_back(bytes.clone());
         }
@@ -337,11 +339,18 @@ impl Session {
                 Event::Got(queue),
             );
         };
+        // Longer than MQ's length counts: left where it was, and refused.
+        let Ok(length) = u32::try_from(bytes.len()) else {
+            if let Some(held) = self.manager.queues.get_mut(&queue) {
+                held.push_front(bytes);
+            }
+            return refused(TOO_BIG, handle);
+        };
         let mut descriptor = MessageDescriptor::datagram("xmip");
         descriptor.message_id = self.message_id();
         let mut reply = ApiHeader::call(handle).encode().to_vec();
         reply.extend_from_slice(&descriptor.encode());
-        reply.extend_from_slice(&encode_get_options(&queue, options, wait, bytes.len()));
+        reply.extend_from_slice(&encode_get_options(&queue, options, wait, length));
         reply.extend_from_slice(&bytes);
         if options & GET_SYNCPOINT != 0 {
             self.unit.push((queue.clone(), bytes));
@@ -371,9 +380,11 @@ impl Session {
     fn message_id(&mut self) -> [u8; 24] {
         let mut id = [0u8; 24];
         id[0..4].copy_from_slice(b"AMQ ");
-        id[4..12].copy_from_slice(&fixed(&self.manager.name, 8));
+        for (slot, byte) in id[4..12].iter_mut().zip(fixed(&self.manager.name, 8)) {
+            *slot = byte;
+        }
         id[20..24].copy_from_slice(&self.next_id.to_be_bytes());
-        self.next_id += 1;
+        self.next_id = self.next_id.wrapping_add(1);
         id
     }
 }

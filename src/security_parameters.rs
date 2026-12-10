@@ -16,9 +16,9 @@
 
 use net::login::Offered;
 use transport::Login;
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, fitting, protocol_error};
 
-use crate::segment::be32;
+use crate::segment::be32_at;
 
 /// The eyecatcher the record opens with.
 const EYECATCHER: &[u8; 4] = b"CAUT";
@@ -28,20 +28,32 @@ const USER_AND_PASSWORD: u32 = 1;
 const FIXED: usize = 24;
 
 /// The record presenting `login`.
-#[must_use]
-pub fn encode(login: &Login) -> Vec<u8> {
+///
+/// # Errors
+///
+/// Where the user or the password is longer than the record's lengths count.
+pub(crate) fn encode(login: &Login) -> Result<Vec<u8>> {
     let (user, password) = (login.user.as_bytes(), login.password.as_bytes());
-    let length = |bytes: &[u8]| u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_be_bytes();
-    let mut out = Vec::with_capacity(FIXED + user.len() + password.len());
-    out.extend_from_slice(EYECATCHER);
-    out.extend_from_slice(&USER_AND_PASSWORD.to_be_bytes());
-    out.extend_from_slice(&length(user));
-    out.extend_from_slice(&length(password));
-    out.extend_from_slice(&length(user));
-    out.extend_from_slice(&length(password));
-    out.extend_from_slice(user);
-    out.extend_from_slice(password);
-    out
+    let length = |bytes: &[u8], what: &str| {
+        fitting(
+            bytes.len(),
+            format_args!("{what} longer than the record counts"),
+        )
+        .map(u32::to_be_bytes)
+    };
+    let (user_length, password_length) = (length(user, "a user")?, length(password, "a password")?);
+    // One allocation of the record's whole length.
+    Ok([
+        EYECATCHER.as_slice(),
+        &USER_AND_PASSWORD.to_be_bytes(),
+        &user_length,
+        &password_length,
+        &user_length,
+        &password_length,
+        user,
+        password,
+    ]
+    .concat())
 }
 
 /// The user and password `body` presents, as a queue manager reads them:
@@ -51,37 +63,46 @@ pub fn encode(login: &Login) -> Vec<u8> {
 ///
 /// Where the record is not `CAUT`, presents something other than a user
 /// and a password, or is shorter than the lengths it gives.
-pub fn decode(body: &[u8]) -> Result<Offered<'_>> {
-    let fixed = body
-        .get(..FIXED)
-        .filter(|fixed| fixed.starts_with(EYECATCHER))
+pub(crate) fn decode(body: &[u8]) -> Result<Offered<'_>> {
+    let (fixed, rest) = body
+        .split_at_checked(FIXED)
+        .filter(|(fixed, _)| fixed.starts_with(EYECATCHER))
         .ok_or_else(|| protocol_error("a user identification record that is not CAUT"))?;
-    if be32(&fixed[4..8]) != USER_AND_PASSWORD {
+    if be32_at(fixed, 4)? != USER_AND_PASSWORD {
         return Err(protocol_error(
             "a user identification record presenting no user and password",
         ));
     }
-    let user = be32(&fixed[16..20]) as usize;
-    let password = be32(&fixed[20..24]) as usize;
-    let text = |from: usize, length: usize| {
-        body.get(from..from.saturating_add(length))
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            .ok_or_else(|| protocol_error("a user identification record shorter than it says"))
-    };
+    let short = || protocol_error("a user identification record shorter than it says");
+    let (user, rest) = rest
+        .split_at_checked(be32_at(fixed, 16)? as usize)
+        .ok_or_else(short)?;
+    let password = rest.get(..be32_at(fixed, 20)? as usize).ok_or_else(short)?;
     Ok(Offered {
-        user: text(FIXED, user)?,
-        secret: text(FIXED.saturating_add(user), password)?,
+        user: text(user)?,
+        secret: text(password)?,
+    })
+}
+
+/// A user or a password as the text it is, or why it is not.
+fn text(bytes: &[u8]) -> Result<&str> {
+    str::from_utf8(bytes).map_err(|e| {
+        protocol_error(format!(
+            "a user identification record whose text is not UTF-8: {e}"
+        ))
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
     fn a_user_and_password_round_trip_and_a_short_record_is_refused() {
         let login = Login::new("xmip", "drawn-0123");
-        let record = encode(&login);
+        let record = encode(&login).expect("encode");
         assert_eq!(&record[..4], b"CAUT");
         assert_eq!(record.len(), FIXED + 4 + 10);
         let offered = decode(&record).expect("read");
@@ -93,7 +114,7 @@ mod tests {
                 .message
                 .contains("shorter")
         );
-        assert!(decode(b"CAUX").is_err(), "not CAUT");
+        assert_matches!(decode(b"CAUX"), Err(_), "not CAUT");
         let mut other = record.clone();
         other[7] = 2;
         assert!(
