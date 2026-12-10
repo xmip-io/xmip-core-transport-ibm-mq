@@ -1,4 +1,8 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that arrive as messages on an IBM MQ queue. One message is one
 //! Stream.
@@ -444,7 +448,7 @@ mod tests {
         assert_eq!(second.bytes, long, "a mebibyte across segments");
         let third = session.next_put().expect("put").expect("one");
         assert_eq!(third.bytes, [] as [u8; 0]);
-        assert!(session.next_put().expect("closed").is_none());
+        assert_matches!(session.next_put(), Ok(None), "closed");
         let opened = sender.join().expect("thread").expect("sending");
         assert_eq!(opened, 1);
         assert_eq!(session.queue("ORDERS").len(), 3);
@@ -689,13 +693,11 @@ mod tests {
         let far_end = IbmMqTransport::new("127.0.0.1:0", "QM1", "ORDERS").timing_out_after(secs(2));
         let (listener, address) = far_end.bind().expect("binding");
         let sender = std::thread::spawn(move || {
-            let near = IbmMqTransport::new(address.clone(), "QM1", "ORDERS")
+            let near = IbmMqTransport::new(address, "QM1", "ORDERS")
                 .timing_out_after(secs(2))
                 .waiting(Duration::ZERO);
             let wrong = near.send("QM9/ORDERS", b"x");
             let unknown = near.send("NOWHERE", b"x");
-            let big = QueueManager::new("QM1");
-            drop(big);
             let mut client = near.connect()?;
             let handle = client.open("ORDERS", descriptor::OPEN_OUTPUT)?;
             let too_big = client.put(handle, &[0u8; 101], None);
@@ -766,7 +768,7 @@ mod tests {
             arrived.origin_uri
         );
         assert_eq!(mq.name(), "ibm-mq");
-        assert!(mq.refuses(&[0, 0xff]).is_none(), "bytes are bytes");
+        assert_matches!(mq.refuses(&[0, 0xff]), None, "bytes are bytes");
     }
 
     #[test]

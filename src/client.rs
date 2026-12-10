@@ -111,14 +111,14 @@ impl Client {
         let theirs = InitialData::decode(&answer.body)?;
         client.max_message = client.max_message.min(theirs.max_message);
         if let Some(login) = opening.login {
-            client.request += 1;
+            client.request = client.request.wrapping_add(1);
             let record = security_parameters::encode(login)?;
             let segment = Segment::new(CONNECTION_AUTHENTICATION, 1, client.request, record);
             write_segment(client.wire.get_mut(), &segment)?;
         }
         let mut body = ApiHeader::call(0).encode().to_vec();
-        body.extend_from_slice(&fixed(opening.queue_manager, 48));
-        body.extend_from_slice(&fixed(opening.application, 28));
+        body.extend(fixed(opening.queue_manager, 48));
+        body.extend(fixed(opening.application, 28));
         body.extend_from_slice(&application_type().to_be_bytes());
         body.extend_from_slice(&[0u8; 32]);
         body.extend_from_slice(&0u32.to_be_bytes());
@@ -229,7 +229,9 @@ impl Client {
             .unwrap_or(i32::MAX)
             .unsigned_abs();
         body.extend_from_slice(&encode_get_options("", options, interval, self.max_message));
-        let waited = self.timeout.map(|timeout| timeout + wait);
+        // A ceiling: a wait past what a Duration holds is as long as a read
+        // can be told to wait.
+        let waited = self.timeout.map(|timeout| timeout.saturating_add(wait));
         self.wire
             .get_ref()
             .socket()
@@ -248,7 +250,7 @@ impl Client {
         }
         judge(&header)?;
         let (descriptor, rest) = MessageDescriptor::decode(rest)?;
-        let (length, data) = decode_options(rest, b"GMO ", MQGMO_LENGTH)?;
+        let (length, data) = decode_options(rest, *b"GMO ", MQGMO_LENGTH)?;
         let data = data
             .get(..length)
             .ok_or_else(|| protocol_error("a got message shorter than its length"))?;
@@ -312,7 +314,9 @@ impl Client {
     }
 
     fn call(&mut self, kind: u8, body: Vec<u8>) -> Result<Segment> {
-        self.request += 1;
+        // A request id names a reply among the few in flight; it wraps on a
+        // connection kept past four billion calls rather than panic.
+        self.request = self.request.wrapping_add(1);
         write_segment(
             self.wire.get_mut(),
             &Segment::new(kind, 1, self.request, body),

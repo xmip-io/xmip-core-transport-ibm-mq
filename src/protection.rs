@@ -44,15 +44,18 @@ pub struct Protection {
     presenting: Option<Presenting>,
 }
 
-/// The TLS a channel speaks: Xmip's TLS narrowed to the suites its
-/// `CipherSpec` means and indicating the channel, built once.
-#[cfg(feature = "tls")]
-type Guarding = tls::ClientSettings;
-
-/// A build that carries no TLS guards no channel.
-#[cfg(not(feature = "tls"))]
-#[derive(Clone, Debug)]
-enum Guarding {}
+cfg_select! {
+    feature = "tls" => {
+        /// The TLS a channel speaks: Xmip's TLS narrowed to the suites its
+        /// `CipherSpec` means and indicating the channel, built once.
+        type Guarding = tls::ClientSettings;
+    }
+    _ => {
+        /// A build that carries no TLS guards no channel.
+        #[derive(Clone, Debug)]
+        enum Guarding {}
+    }
+}
 
 impl Protection {
     /// In the clear, presenting nothing: a channel that names no
@@ -168,37 +171,40 @@ impl Protection {
     }
 }
 
-/// `tcp` to `server` in the channel's TLS, presenting the certificate
-/// `presenting` names, read now.
-#[cfg(feature = "tls")]
-fn guarding(
-    guard: &Guarding,
-    presenting: Option<&Presenting>,
-    server: &str,
-    tcp: std::net::TcpStream,
-) -> Result<Wire> {
-    let framed = presenting.and_then(|presenting| presenting.framed(Frame::Certificate));
-    let settings = match framed {
-        Some((held, form)) => {
-            let channel = Channel::protected();
-            let certificate = held.said(form, "", &channel, SETTINGS.technology)?;
-            guard.presenting(certificate.bytes())?
+cfg_select! {
+    feature = "tls" => {
+        /// `tcp` to `server` in the channel's TLS, presenting the
+        /// certificate `presenting` names, read now.
+        fn guarding(
+            guard: &Guarding,
+            presenting: Option<&Presenting>,
+            server: &str,
+            tcp: std::net::TcpStream,
+        ) -> Result<Wire> {
+            let framed = presenting.and_then(|presenting| presenting.framed(Frame::Certificate));
+            let settings = match framed {
+                Some((held, form)) => {
+                    let channel = Channel::protected();
+                    let certificate = held.said(form, "", &channel, SETTINGS.technology)?;
+                    guard.presenting(certificate.bytes())?
+                }
+                None => guard.clone(),
+            };
+            let host = net::authority::host_of(server);
+            Ok(Wire::Guarded(Box::new(settings.client(host, tcp)?)))
         }
-        None => guard.clone(),
-    };
-    let host = net::authority::host_of(server);
-    Ok(Wire::Guarded(Box::new(settings.client(host, tcp)?)))
-}
-
-/// Never called: a build without TLS holds no guard.
-#[cfg(not(feature = "tls"))]
-fn guarding(
-    guard: &Guarding,
-    _presenting: Option<&Presenting>,
-    _server: &str,
-    _tcp: std::net::TcpStream,
-) -> Result<Wire> {
-    match *guard {}
+    }
+    _ => {
+        /// Never called: a build without TLS holds no guard.
+        fn guarding(
+            guard: &Guarding,
+            _presenting: Option<&Presenting>,
+            _server: &str,
+            _tcp: std::net::TcpStream,
+        ) -> Result<Wire> {
+            match *guard {}
+        }
+    }
 }
 
 /// The refusal of a `CipherSpec` by a build that carries no TLS.
@@ -211,8 +217,10 @@ pub fn without_tls() -> TransportError {
     ))
 }
 
-#[cfg(all(test, feature = "tls"))]
+#[cfg(test)]
+#[cfg(feature = "tls")]
 mod tests {
+    use std::assert_matches;
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::time::Duration;
@@ -409,7 +417,7 @@ mod tests {
                 refused.message.contains("did not take this Location's TLS"),
                 "{refused}"
             );
-            assert!(served.is_err(), "the queue manager took no conversation");
+            assert_matches!(served, Err(_), "the queue manager took no conversation");
         }
     }
 
@@ -423,14 +431,14 @@ mod tests {
             "{refused}"
         );
         assert!(refused.message.contains("\"cipher_spec\""), "{refused}");
-        assert!(served.is_err());
+        assert_matches!(served, Err(_));
         let (sent, served) = exchange(guarded(&held, TLS13, None), Admission::open());
         let refused = sent.expect_err("in TLS");
         assert!(
             refused.message.contains("did not take this Location's TLS"),
             "{refused}"
         );
-        assert!(served.is_err());
+        assert_matches!(served, Err(_));
     }
 
     #[test]
@@ -441,10 +449,9 @@ mod tests {
             .expect_err("in the clear");
         assert!(refused.message.contains("speaks in the clear"), "{refused}");
         assert!(refused.message.contains("\"cipher_spec\""), "{refused}");
-        assert!(
-            Protection::clear()
-                .presenting(party(&held, "party-x.tls", None))
-                .is_err(),
+        assert_matches!(
+            Protection::clear().presenting(party(&held, "party-x.tls", None)),
+            Err(_),
             "a Party's certificate"
         );
         let xmip = held.kept.xmip("node-1", "party-x.tls");

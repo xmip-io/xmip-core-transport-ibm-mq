@@ -124,6 +124,10 @@ const WAIT: Duration = Duration::from_millis(300);
 /// waited before it gave up, and how long the next get took once a message
 /// was put while it waited. What each does is `src/lib.rs`'s test of the
 /// same.
+#[expect(
+    clippy::expect_used,
+    reason = "a test's far end: a bind, a session or a thread that fails is the test's failure"
+)]
 fn waited_and_put_meanwhile() -> (Duration, Duration) {
     let far_end = IbmMqTransport::new("127.0.0.1:0", "QM1", "ORDERS").timing_out_after(secs(5));
     let (listener, address) = far_end.bind().expect("binding");

@@ -8,9 +8,11 @@
 //! little: a name, a handle's options, a message id, a length. The rest is
 //! carried so a queue manager sees what it expects.
 
+use std::iter;
+
 use transport::error::{Result, protocol_error};
 
-use crate::segment::be32;
+use crate::segment::{be32_at, cut_short};
 
 const MQMD_LENGTH: usize = 324;
 pub const MQPMO_LENGTH: usize = 128;
@@ -38,12 +40,10 @@ const DATAGRAM: u32 = 8;
 /// The level of the format and protocol this crate speaks.
 const FAP_LEVEL: u8 = 10;
 
-/// `text` in a field `width` wide, space-padded or cut.
-#[must_use]
-pub fn fixed(text: &str, width: usize) -> Vec<u8> {
-    let mut out = text.as_bytes().to_vec();
-    out.resize(width, b' ');
-    out
+/// `text` in a field `width` wide, space-padded or cut: bytes to extend a
+/// structure with, never a buffer of their own.
+pub fn fixed(text: &str, width: usize) -> impl Iterator<Item = u8> {
+    text.bytes().chain(iter::repeat(b' ')).take(width)
 }
 
 /// The text of a fixed field, its padding and any NUL gone.
@@ -57,18 +57,33 @@ pub fn text_of(field: &[u8]) -> String {
 /// A field of `width` at `at`, or the refusal.
 fn field(bytes: &[u8], at: usize, width: usize) -> Result<&[u8]> {
     bytes
-        .get(at..at + width)
-        .ok_or_else(|| protocol_error(format!("a structure cut short at byte {at}")))
+        .get(at..)
+        .and_then(|from| from.get(..width))
+        .ok_or_else(|| cut_short(at))
 }
 
-fn eyecatcher(bytes: &[u8], expected: [u8; 4], length: usize) -> Result<()> {
-    (bytes.len() >= length && bytes.starts_with(&expected)).ok_or_else(|| {
-        protocol_error(format!(
-            "not {:?}: {:?}",
-            String::from_utf8_lossy(&expected),
-            String::from_utf8_lossy(&bytes[..bytes.len().min(4)])
-        ))
-    })
+/// The id of twenty-four bytes at `at`, or the refusal.
+fn id_at(bytes: &[u8], at: usize) -> Result<[u8; 24]> {
+    bytes
+        .get(at..)
+        .and_then(<[u8]>::first_chunk::<24>)
+        .copied()
+        .ok_or_else(|| cut_short(at))
+}
+
+/// The structure of `length` bytes at the start of `bytes` that opens with
+/// `expected`, and what follows it.
+fn eyecatcher(bytes: &[u8], expected: [u8; 4], length: usize) -> Result<(&[u8], &[u8])> {
+    bytes
+        .split_at_checked(length)
+        .filter(|(structure, _)| structure.starts_with(&expected))
+        .ok_or_else(|| {
+            protocol_error(format!(
+                "not {:?}: {:?}",
+                String::from_utf8_lossy(&expected),
+                String::from_utf8_lossy(bytes.get(..4).unwrap_or(bytes))
+            ))
+        })
 }
 
 /// The `MsgId` a keyed put carries: a UUID's sixteen octets, then eight
@@ -79,12 +94,12 @@ fn eyecatcher(bytes: &[u8], expected: [u8; 4], length: usize) -> Result<()> {
 pub fn message_id_of(key: &str) -> [u8; 24] {
     let mut id = [0u8; 24];
     let digits: String = key.chars().filter(|c| *c != '-').collect();
-    match codec::hex::decode(&digits) {
-        Ok(octets) if octets.len() == 16 && key.len() == 36 => id[..16].copy_from_slice(&octets),
-        _ => {
-            let octets = &key.as_bytes()[..key.len().min(24)];
-            id[..octets.len()].copy_from_slice(octets);
-        }
+    let uuid = codec::hex::decode(&digits)
+        .ok()
+        .filter(|octets| octets.len() == 16 && key.len() == 36);
+    let octets = uuid.as_deref().unwrap_or(key.as_bytes());
+    for (slot, octet) in id.iter_mut().zip(octets) {
+        *slot = *octet;
     }
     id
 }
@@ -138,22 +153,22 @@ impl MessageDescriptor {
         out.extend_from_slice(&0u32.to_be_bytes());
         out.extend_from_slice(&crate::segment::ENCODING.to_be_bytes());
         out.extend_from_slice(&u32::from(crate::segment::CCSID).to_be_bytes());
-        out.extend_from_slice(&fixed(&self.format, 8));
+        out.extend(fixed(&self.format, 8));
         out.extend_from_slice(&u32::MAX.to_be_bytes());
         out.extend_from_slice(&2u32.to_be_bytes());
         out.extend_from_slice(&self.message_id);
         out.extend_from_slice(&self.correlation_id);
         out.extend_from_slice(&0u32.to_be_bytes());
-        out.extend_from_slice(&fixed("", 48));
-        out.extend_from_slice(&fixed("", 48));
-        out.extend_from_slice(&fixed(&self.user_identifier, 12));
+        out.extend(fixed("", 48));
+        out.extend(fixed("", 48));
+        out.extend(fixed(&self.user_identifier, 12));
         out.extend_from_slice(&[0u8; 32]);
-        out.extend_from_slice(&fixed("", 32));
+        out.extend(fixed("", 32));
         out.extend_from_slice(&0u32.to_be_bytes());
-        out.extend_from_slice(&fixed(&self.put_application, 28));
-        out.extend_from_slice(&fixed("", 8));
-        out.extend_from_slice(&fixed("", 8));
-        out.extend_from_slice(&fixed("", 4));
+        out.extend(fixed(&self.put_application, 28));
+        out.extend(fixed("", 8));
+        out.extend(fixed("", 8));
+        out.extend(fixed("", 4));
         debug_assert_eq!(out.len(), MQMD_LENGTH);
         out
     }
@@ -163,20 +178,16 @@ impl MessageDescriptor {
     /// # Errors
     /// Where the bytes are not an `MQMD`.
     pub fn decode(bytes: &[u8]) -> Result<(Self, &[u8])> {
-        eyecatcher(bytes, *b"MD  ", MQMD_LENGTH)?;
-        let mut message_id = [0u8; 24];
-        message_id.copy_from_slice(field(bytes, 48, 24)?);
-        let mut correlation_id = [0u8; 24];
-        correlation_id.copy_from_slice(field(bytes, 72, 24)?);
+        let (md, rest) = eyecatcher(bytes, *b"MD  ", MQMD_LENGTH)?;
         Ok((
             Self {
-                message_id,
-                correlation_id,
-                format: text_of(field(bytes, 32, 8)?),
-                user_identifier: text_of(field(bytes, 196, 12)?),
-                put_application: text_of(field(bytes, 276, 28)?),
+                message_id: id_at(md, 48)?,
+                correlation_id: id_at(md, 72)?,
+                format: text_of(field(md, 32, 8)?),
+                user_identifier: text_of(field(md, 196, 12)?),
+                put_application: text_of(field(md, 276, 28)?),
             },
-            &bytes[MQMD_LENGTH..],
+            rest,
         ))
     }
 }
@@ -192,8 +203,8 @@ pub fn encode_put_options(resolved_queue: &str, data_length: u32) -> Vec<u8> {
     for _ in 0..5 {
         out.extend_from_slice(&0u32.to_be_bytes());
     }
-    out.extend_from_slice(&fixed(resolved_queue, 48));
-    out.extend_from_slice(&fixed("", 48));
+    out.extend(fixed(resolved_queue, 48));
+    out.extend(fixed("", 48));
     out.extend_from_slice(&data_length.to_be_bytes());
     out
 }
@@ -215,7 +226,7 @@ pub fn encode_get_options(
     out.extend_from_slice(&wait.to_be_bytes());
     out.extend_from_slice(&0u32.to_be_bytes());
     out.extend_from_slice(&0u32.to_be_bytes());
-    out.extend_from_slice(&fixed(resolved_queue, 48));
+    out.extend(fixed(resolved_queue, 48));
     out.extend_from_slice(&buffer_length.to_be_bytes());
     out
 }
@@ -225,14 +236,11 @@ pub fn encode_get_options(
 ///
 /// # Errors
 /// Where the bytes are not the options named by `eyecatcher`.
-pub fn decode_options<'a>(
-    bytes: &'a [u8],
-    catcher: &[u8; 4],
-    length: usize,
-) -> Result<(usize, &'a [u8])> {
-    eyecatcher(bytes, *catcher, length)?;
-    let declared = be32(field(bytes, length, 4)?) as usize;
-    Ok((declared, &bytes[length + 4..]))
+pub fn decode_options(bytes: &[u8], catcher: [u8; 4], length: usize) -> Result<(usize, &[u8])> {
+    let (_, rest) = eyecatcher(bytes, catcher, length)?;
+    let declared = be32_at(bytes, length)? as usize;
+    // The four bytes are there: the length was just read from them.
+    Ok((declared, rest.get(4..).unwrap_or_default()))
 }
 
 /// The options and the wait interval in milliseconds of the get message
@@ -241,8 +249,8 @@ pub fn decode_options<'a>(
 /// # Errors
 /// Where the bytes are not get message options.
 pub fn get_options_of(bytes: &[u8]) -> Result<(u32, u32)> {
-    eyecatcher(bytes, *b"GMO ", MQGMO_LENGTH)?;
-    Ok((be32(field(bytes, 8, 4)?), be32(field(bytes, 12, 4)?)))
+    let (gmo, _) = eyecatcher(bytes, *b"GMO ", MQGMO_LENGTH)?;
+    Ok((be32_at(gmo, 8)?, be32_at(gmo, 12)?))
 }
 
 /// The object descriptor, `MQOD` version 1: a queue by name.
@@ -252,10 +260,10 @@ pub fn encode_object(queue: &str) -> Vec<u8> {
     out.extend_from_slice(b"OD  ");
     out.extend_from_slice(&1u32.to_be_bytes());
     out.extend_from_slice(&1u32.to_be_bytes());
-    out.extend_from_slice(&fixed(queue, 48));
-    out.extend_from_slice(&fixed("", 48));
-    out.extend_from_slice(&fixed("", 48));
-    out.extend_from_slice(&fixed("", 12));
+    out.extend(fixed(queue, 48));
+    out.extend(fixed("", 48));
+    out.extend(fixed("", 48));
+    out.extend(fixed("", 12));
     out
 }
 
@@ -264,11 +272,11 @@ pub fn encode_object(queue: &str) -> Vec<u8> {
 /// # Errors
 /// Where the bytes are not an `MQOD` naming a queue.
 pub fn decode_object(bytes: &[u8]) -> Result<(String, &[u8])> {
-    eyecatcher(bytes, *b"OD  ", MQOD_LENGTH)?;
-    if be32(&bytes[8..12]) != 1 {
+    let (od, rest) = eyecatcher(bytes, *b"OD  ", MQOD_LENGTH)?;
+    if be32_at(od, 8)? != 1 {
         return Err(protocol_error("an object that is not a queue"));
     }
-    Ok((text_of(&bytes[12..60]), &bytes[MQOD_LENGTH..]))
+    Ok((text_of(field(od, 12, 48)?), rest))
 }
 
 /// The initial data each side opens with: level, sizes, channel and
@@ -295,10 +303,10 @@ impl InitialData {
         );
         out.extend_from_slice(&self.max_message.to_be_bytes());
         out.extend_from_slice(&999_999_999u32.to_be_bytes());
-        out.extend_from_slice(&fixed(&self.channel, 20));
+        out.extend(fixed(&self.channel, 20));
         out.extend_from_slice(&[0, 0]);
         out.extend_from_slice(&crate::segment::CCSID.to_be_bytes());
-        out.extend_from_slice(&fixed(&self.queue_manager, 48));
+        out.extend(fixed(&self.queue_manager, 48));
         out.push(0);
         debug_assert_eq!(out.len(), ID_LENGTH);
         out
@@ -307,17 +315,19 @@ impl InitialData {
     /// # Errors
     /// Where the bytes are not initial data.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        eyecatcher(bytes, *b"ID  ", ID_LENGTH)?;
+        let (id, _) = eyecatcher(bytes, *b"ID  ", ID_LENGTH)?;
         Ok(Self {
-            max_message: be32(&bytes[15..19]),
-            channel: text_of(&bytes[23..43]),
-            queue_manager: text_of(&bytes[47..95]),
+            max_message: be32_at(id, 15)?,
+            channel: text_of(field(id, 23, 20)?),
+            queue_manager: text_of(field(id, 47, 48)?),
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -335,14 +345,14 @@ mod tests {
         let pmo = encode_put_options("ORDERS", 5);
         assert_eq!(pmo.len(), MQPMO_LENGTH + 4);
         assert_eq!(
-            decode_options(&pmo, b"PMO ", MQPMO_LENGTH).expect("pmo").0,
+            decode_options(&pmo, *b"PMO ", MQPMO_LENGTH).expect("pmo").0,
             5
         );
         let gmo = encode_get_options("", GET_SYNCPOINT | GET_WAIT, 1500, 4096);
         assert_eq!(gmo.len(), MQGMO_LENGTH + 4);
         assert_eq!(get_options_of(&gmo).expect("options"), (0x0003, 1500));
         assert_eq!(
-            decode_options(&gmo, b"GMO ", MQGMO_LENGTH).expect("gmo").0,
+            decode_options(&gmo, *b"GMO ", MQGMO_LENGTH).expect("gmo").0,
             4096
         );
         let od = encode_object("ORDERS");
@@ -359,10 +369,13 @@ mod tests {
 
     #[test]
     fn a_wrong_eyecatcher_or_a_short_structure_is_refused() {
-        assert!(MessageDescriptor::decode(&encode_object("Q")).is_err());
-        assert!(decode_object(&[b"OD  ".to_vec(), vec![0; 10]].concat()).is_err());
-        assert!(InitialData::decode(b"ID  ").is_err());
+        assert_matches!(MessageDescriptor::decode(&encode_object("Q")), Err(_));
+        assert_matches!(
+            decode_object(&[b"OD  ".to_vec(), vec![0; 10]].concat()),
+            Err(_)
+        );
+        assert_matches!(InitialData::decode(b"ID  "), Err(_));
         assert_eq!(text_of(b"ORDERS  \0"), "ORDERS");
-        assert_eq!(fixed("Q", 3), b"Q  ");
+        assert_eq!(fixed("Q", 3).collect::<Vec<_>>(), b"Q  ");
     }
 }

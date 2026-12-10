@@ -79,6 +79,15 @@ impl Admission {
     /// Where the handshake fails: a client in the clear, one offering no
     /// suite the channel's `CipherSpec` means, or one presenting no
     /// certificate the anchors take where one is demanded.
+    #[cfg_attr(
+        not(feature = "tls"),
+        expect(
+            clippy::unused_self,
+            clippy::unnecessary_wraps,
+            reason = "the guard and the failed handshake are the tls feature's; the signature is \
+                      one for both builds"
+        )
+    )]
     pub fn answer(&self, tcp: TcpStream) -> Result<(Wire, Admitted)> {
         #[cfg(feature = "tls")]
         let tcp = match &self.guard {

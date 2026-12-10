@@ -44,24 +44,30 @@ impl Wire {
 impl Drop for Wire {
     /// TLS ends with `close_notify` (RFC 8446 section 6.1), so the far end
     /// reads the conversation's end as one and not as a cut; as far as the
-    /// socket takes it, since the far end may be gone.
+    /// socket takes it at once, since the far end may be gone or stopped
+    /// reading. A drop never waits: the socket is made nonblocking first,
+    /// and where it cannot be, nothing is written.
     fn drop(&mut self) {
         match self {
             Self::Plain(_) => {}
             #[cfg(feature = "tls")]
             Self::Guarded(guarded) => {
                 guarded.conn.send_close_notify();
-                while guarded.conn.wants_write()
-                    && matches!(guarded.conn.write_tls(&mut guarded.sock), Ok(1..))
-                {
+                if guarded.sock.set_nonblocking(true).is_ok() {
+                    while guarded.conn.wants_write()
+                        && matches!(guarded.conn.write_tls(&mut guarded.sock), Ok(1..))
+                    {
+                    }
                 }
             }
             #[cfg(feature = "tls")]
             Self::Answered(answered) => {
                 answered.conn.send_close_notify();
-                while answered.conn.wants_write()
-                    && matches!(answered.conn.write_tls(&mut answered.sock), Ok(1..))
-                {
+                if answered.sock.set_nonblocking(true).is_ok() {
+                    while answered.conn.wants_write()
+                        && matches!(answered.conn.write_tls(&mut answered.sock), Ok(1..))
+                    {
+                    }
                 }
             }
         }
