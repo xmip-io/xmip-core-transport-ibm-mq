@@ -24,7 +24,7 @@ pub(crate) fn judge(header: &ApiHeader) -> Result<()> {
 /// a broken connection or a full queue will clear; the rest will not.
 #[must_use]
 pub(crate) fn reason_error(reason: u32, context: &str) -> TransportError {
-    let retryable = matches!(reason, 2009 | 2053 | 2059 | 2161 | 2162 | 2195);
+    let retryable = matches!(reason, 2009 | 2053 | 2059 | 2080 | 2161 | 2162 | 2195);
     TransportError {
         message: format!("{context}: MQRC {reason}"),
         retryable,

@@ -91,17 +91,21 @@ impl Client {
     /// connection: `2035` said for the login presented, or none.
     pub fn connect(wire: Wire, opening: &Opening<'_>) -> Result<Self> {
         let guarded = wire.guarded();
+        // Advertise the room the wire actually has, including space for
+        // the descriptor and options. The manager may negotiate less.
+        let capacity = net::MAX_BODY.saturating_sub(crate::segment::MAX_TRANSMISSION);
+        let max_message = u32::try_from(capacity).unwrap_or(u32::MAX);
         let mut client = Self {
             wire: BufReader::new(wire),
             request: 0,
-            max_message: DEFAULT_MAX_MESSAGE,
+            max_message,
             queue_manager: opening.queue_manager.to_string(),
             held: BTreeMap::new(),
             in_unit: false,
             timeout: opening.timeout,
         };
         let mine = InitialData {
-            max_message: DEFAULT_MAX_MESSAGE,
+            max_message,
             channel: opening.channel.to_string(),
             queue_manager: opening.queue_manager.to_string(),
         };
