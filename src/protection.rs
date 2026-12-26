@@ -471,8 +471,8 @@ mod tests {
             .expect("read now")
             .expect("a login");
         assert_eq!(
-            (login.user.as_str(), login.password),
-            ("xmip", held.password)
+            (login.user.as_str(), login.password.as_str()),
+            ("xmip", held.password.as_str())
         );
     }
 }
