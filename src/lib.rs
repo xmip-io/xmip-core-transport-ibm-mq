@@ -305,17 +305,6 @@ impl Transport for IbmMqTransport {
                 let arrived =
                     Arrived::whole(origin, bytes, unit::acknowledgement(&self.receivers, &key))
                         .detected();
-                let arrived = if descriptor.message_id == [0; 24] {
-                    arrived
-                } else {
-                    arrived.with_record(&[
-                        "ibm-mq",
-                        &self.server,
-                        &self.queue_manager,
-                        &self.queue,
-                        &codec::hex::encode(&descriptor.message_id),
-                    ])
-                };
                 match descriptor.user_identifier.as_str() {
                     "" => arrived,
                     user => arrived.observing(IBM_MQ_USER_IDENTIFIER, user),
@@ -425,6 +414,8 @@ mod tests {
                 let arrived = near.receive()?;
                 assert!(arrived.len() <= 1, "one message a receive");
                 for one in arrived {
+                    // A MsgId can be its application's, so it is no record.
+                    assert!(one.source_record().is_none());
                     taken.push(one.taken()?);
                 }
             }

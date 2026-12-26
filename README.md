@@ -14,6 +14,8 @@ A receive gets one message under syncpoint, on a connection of its own (no put e
 
 A message got under syncpoint is the queue manager's own claim: no other getter sees it until it is committed or backed out, so `Transport::claims` answers `None`.
 
+A node that dies after its Ledger has the Message and before its unit is committed is delivered it again, so a receive is at least once: the `MsgId` can be what the putting application chose, so it is no record of what was received (`Arrived::with_record`). Until 2026-12-25 it was, and a second message under an id already seen was taken off the queue and lost.
+
 ## Security
 
 Security as IBM MQ defines it, Transport Layer Security (TLS) and a user identification record (ADR-0033 and ADR-0019 clause 3, amendments 2026-12-03). The service links the crate with its `tls` feature.
