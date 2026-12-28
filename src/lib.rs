@@ -21,7 +21,8 @@
 //! after it is an empty receive, so an idle Location never spins; each
 //! message is its own unit of work, and its own
 //! verdict settles it: `MQCMIT` takes it off the queue once the runtime
-//! accepted or refused it, `MQBACK` puts it back where the cycle failed
+//! accepted it, or refused it — then first put on the Location's
+//! `backout_queue`, where it names one — `MQBACK` puts it back where the cycle failed
 //! ([`unit`]). A Send Location connects, opens for output and puts the
 //! Stream as one datagram. `client.rs` is Xmip's side; `manager.rs` is the queue
 //! manager a test or the System Tests put on loopback.
@@ -105,6 +106,8 @@ use context::property::IBM_MQ_USER_IDENTIFIER;
 #[cfg(feature = "default")]
 use declaration::{DEFAULT_CHANNEL, DEFAULT_WAIT};
 #[cfg(feature = "default")]
+use descriptor::MessageDescriptor;
+#[cfg(feature = "default")]
 pub use manager::{Event, QueueManager, Session};
 #[cfg(feature = "default")]
 use net::Target;
@@ -125,6 +128,10 @@ pub struct IbmMqTransport {
     timeout: Option<Duration>,
     /// How long a receive's get waits on an empty queue.
     wait: Duration,
+    /// The queue a refused message is put on, where one is named.
+    backout_queue: Option<String>,
+    /// Whether a queue manager keeps what a send puts through its restart.
+    persistent: bool,
     /// The connections a send puts on, connected once per server and queue
     /// manager and kept.
     connections: Pool<Client>,
@@ -152,6 +159,8 @@ impl IbmMqTransport {
             channel: DEFAULT_CHANNEL.to_string(),
             timeout: None,
             wait: DEFAULT_WAIT,
+            backout_queue: None,
+            persistent: true,
             connections: Pool::new(),
             receivers: Pool::new(),
             protection: Protection::clear(),
@@ -171,6 +180,21 @@ impl IbmMqTransport {
     #[must_use]
     pub const fn waiting(mut self, wait: Duration) -> Self {
         self.wait = wait;
+        self
+    }
+
+    /// Put a message Xmip refused on `queue`, where one is named, rather than
+    /// only take it off its own ([`unit`]).
+    #[must_use]
+    pub fn setting_aside(mut self, queue: Option<&str>) -> Self {
+        self.backout_queue = queue.map(str::to_string);
+        self
+    }
+
+    /// Put each message persistent, or not, whatever its queue's default.
+    #[must_use]
+    const fn persisting(mut self, persistent: bool) -> Self {
+        self.persistent = persistent;
         self
     }
 
@@ -302,9 +326,9 @@ impl Transport for IbmMqTransport {
             .into_iter()
             .map(|(descriptor, bytes)| {
                 let origin = format!("{origin}{}", codec::hex::encode(&descriptor.message_id));
-                let arrived =
-                    Arrived::whole(origin, bytes, unit::acknowledgement(&self.receivers, &key))
-                        .detected();
+                let aside = self.backout_queue.as_deref();
+                let (body, acknowledgement) = unit::held(&self.receivers, &key, bytes, aside);
+                let arrived = Arrived::new(origin, body, acknowledgement).detected();
                 match descriptor.user_identifier.as_str() {
                     "" => arrived,
                     user => arrived.observing(IBM_MQ_USER_IDENTIFIER, user),
@@ -315,6 +339,10 @@ impl Transport for IbmMqTransport {
 
     fn sending(&self) -> transport::Sending {
         transport::Sending::Gathered("one MQPUT carries the whole message")
+    }
+
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole("one MQGET hands the whole message over")
     }
 
     /// Put the bytes as one message on the queue the target names, on the
@@ -331,6 +359,8 @@ impl Transport for IbmMqTransport {
 impl IbmMqTransport {
     /// The one send, on the connection kept for the target's queue manager.
     fn put(&self, target: &str, bytes: &[u8], key: Option<&str>) -> Result<()> {
+        let mut descriptor = MessageDescriptor::datagram("xmip").keyed(key);
+        descriptor.persistent = self.persistent;
         let (server, queue_manager, queue) = self.resolve(target)?;
         self.connections.exchange(
             &format!("{server}/{queue_manager}"),
@@ -340,7 +370,7 @@ impl IbmMqTransport {
                     queue,
                     descriptor::OPEN_OUTPUT | descriptor::OPEN_FAIL_IF_QUIESCING,
                 )?;
-                client.put(handle, bytes, key).map(|_| ())
+                client.put(handle, bytes, &descriptor).map(|_| ())
             },
         )
     }
@@ -541,6 +571,56 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_message_lands_on_the_backout_queue_as_it_leaves_its_own_or_neither() {
+        let near = |address: &str, aside: &str| {
+            IbmMqTransport::new(address, "QM1", "ORDERS")
+                .timing_out_after(secs(2))
+                .waiting(Duration::ZERO)
+                .setting_aside(Some(aside))
+        };
+        let far_end = IbmMqTransport::new("127.0.0.1:0", "QM1", "ORDERS");
+        let (listener, address) = far_end.bind().expect("binding");
+        let receiver = std::thread::spawn(move || {
+            let refuse = |near: &IbmMqTransport| {
+                let arrived = next_arrival(near.receive()?, "one")?;
+                arrived.refused(transport::Refusal::Unacceptable)
+            };
+            let kept = near(&address, "ORDERS.BACKOUT");
+            refuse(&kept)?;
+            next_arrival(kept.receive()?, "two")?.taken()?;
+            drop(kept);
+            Ok::<_, TransportError>(refuse(&near(&address, "NOWHERE")))
+        });
+        let manager = |messages: &[&[u8]]| {
+            QueueManager::new("QM1")
+                .holding("ORDERS", messages)
+                .with_queue("ORDERS.BACKOUT")
+        };
+        let mut session = manager(&[b"one", b"two"])
+            .accept(&listener, Some(secs(2)))
+            .expect("accepting");
+        let aside = session.next_put().expect("put").expect("one");
+        assert_eq!(aside.bytes, b"one");
+        assert_eq!(
+            session.queue("ORDERS.BACKOUT"),
+            [] as [Vec<u8>; 0],
+            "not committed"
+        );
+        while session.next_event().expect("event").is_some() {}
+        assert_eq!(session.queue("ORDERS.BACKOUT"), [b"one".to_vec()]);
+        assert_eq!(session.queue("ORDERS"), [] as [Vec<u8>; 0]);
+
+        let mut session = manager(&[b"three"])
+            .accept(&listener, Some(secs(2)))
+            .expect("accepting");
+        while session.next_event().expect("event").is_some() {}
+        assert_eq!(session.queue("ORDERS"), [b"three".to_vec()], "never lost");
+        let refused = receiver.join().expect("thread").expect("receiving");
+        let refused = refused.expect_err("no such backout queue");
+        assert!(refused.message.contains("2085"), "{refused}");
+    }
+
+    #[test]
     fn an_empty_queue_is_waited_on_and_a_message_put_meanwhile_is_got_at_once() {
         const WAIT: Duration = Duration::from_millis(300);
         let far_end = IbmMqTransport::new("127.0.0.1:0", "QM1", "ORDERS").timing_out_after(secs(5));
@@ -649,7 +729,7 @@ mod tests {
             let unknown = near.send("NOWHERE", b"x");
             let mut client = near.connect()?;
             let handle = client.open("ORDERS", descriptor::OPEN_OUTPUT)?;
-            let too_big = client.put(handle, &[0u8; 101], None);
+            let too_big = client.put(handle, &[0u8; 101], &MessageDescriptor::datagram("xmip"));
             client.disconnect()?;
             Ok::<_, TransportError>((wrong, unknown, too_big, near.send("only/three/parts", b"")))
         });

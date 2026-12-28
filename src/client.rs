@@ -20,7 +20,8 @@ use transport::error::{Result, classify, protocol_error};
 use transport::pool::{Pooled, alive, quiet};
 
 use crate::descriptor::{
-    GET_FAIL_IF_QUIESCING, GET_SYNCPOINT, GET_WAIT, InitialData, MQGMO_LENGTH, MessageDescriptor,
+    GET_FAIL_IF_QUIESCING, GET_SYNCPOINT, GET_WAIT, InitialData, MQGMO_LENGTH, MQMD_LENGTH,
+    MessageDescriptor, OPEN_FAIL_IF_QUIESCING, OPEN_OUTPUT, PUT_FAIL_IF_QUIESCING, PUT_SYNCPOINT,
     decode_options, encode_get_options, encode_object, encode_put_options, fixed,
 };
 use crate::refusal::{judge, not_authorized, reason_error, unanswered};
@@ -74,9 +75,9 @@ pub struct Client {
     /// The queues [`Client::held`] opened, by name and options, with their
     /// handles: opened once on a connection and kept while it is.
     held: BTreeMap<(String, u32), u32>,
-    /// Whether a get under syncpoint has opened a unit of work that is
-    /// neither committed nor backed out.
-    in_unit: bool,
+    /// The descriptor, as it came, of the message a get under syncpoint
+    /// opened a unit of work with that is neither committed nor backed out.
+    unit: Option<Box<[u8]>>,
     /// How long a reply is waited on beyond what the call itself waits.
     timeout: Option<Duration>,
 }
@@ -101,7 +102,7 @@ impl Client {
             max_message,
             queue_manager: opening.queue_manager.to_string(),
             held: BTreeMap::new(),
-            in_unit: false,
+            unit: None,
             timeout: opening.timeout,
         };
         let mine = InitialData {
@@ -177,13 +178,48 @@ impl Client {
         Ok(handle)
     }
 
-    /// Put `bytes` as one message on `handle`, under `key` as its message
-    /// id where there is one, and take the id the message carries.
+    /// Put `bytes` as one message on `handle` under `descriptor`, and take
+    /// the id the message carries.
     ///
     /// # Errors
     /// Where the message is over what was agreed, or the queue manager
     /// refused.
-    pub fn put(&mut self, handle: u32, bytes: &[u8], key: Option<&str>) -> Result<[u8; 24]> {
+    pub fn put(
+        &mut self,
+        handle: u32,
+        bytes: &[u8],
+        descriptor: &MessageDescriptor,
+    ) -> Result<[u8; 24]> {
+        self.put_as(handle, &descriptor.encode(), PUT_FAIL_IF_QUIESCING, bytes)
+    }
+
+    /// Put the message of the open unit of work, `bytes`, on `queue` under
+    /// the descriptor it was got with — its id, format, character set and
+    /// persistence as its application put it — and commit the two together:
+    /// it leaves the one queue as it lands on the other, or neither.
+    ///
+    /// # Errors
+    /// Where no unit is open, or the queue manager refused: the unit stays
+    /// open, and a connection let go backs it out.
+    pub fn set_aside(&mut self, queue: &str, bytes: &[u8]) -> Result<()> {
+        let descriptor = self
+            .unit
+            .clone()
+            .ok_or_else(|| protocol_error("no message was got to set aside"))?;
+        let handle = self.held(queue, OPEN_OUTPUT | OPEN_FAIL_IF_QUIESCING)?;
+        let options = PUT_SYNCPOINT | PUT_FAIL_IF_QUIESCING;
+        self.put_as(handle, &descriptor, options, bytes)?;
+        self.commit()
+    }
+
+    /// The one MQPUT: `bytes` on `handle` under `descriptor`, an `MQMD`.
+    fn put_as(
+        &mut self,
+        handle: u32,
+        descriptor: &[u8],
+        options: u32,
+        bytes: &[u8],
+    ) -> Result<[u8; 24]> {
         let too_big = |message: &str| reason_error(TOO_BIG, message);
         ceiling::within(
             bytes.len(),
@@ -194,8 +230,8 @@ impl Client {
         // Under a u32 ceiling, so the length the options carry holds it.
         let length = u32::try_from(bytes.len()).map_err(|over| too_big(&over.to_string()))?;
         let mut body = ApiHeader::call(handle).encode().to_vec();
-        body.extend_from_slice(&MessageDescriptor::datagram("xmip").keyed(key).encode());
-        body.extend_from_slice(&encode_put_options("", length));
+        body.extend_from_slice(descriptor);
+        body.extend_from_slice(&encode_put_options("", options, length));
         body.extend_from_slice(bytes);
         let reply = self.call(MQPUT, body)?;
         let (header, rest) = ApiHeader::decode(&reply.body)?;
@@ -253,12 +289,13 @@ impl Client {
             return Ok(None);
         }
         judge(&header)?;
+        let as_got = rest.get(..MQMD_LENGTH).unwrap_or_default();
         let (descriptor, rest) = MessageDescriptor::decode(rest)?;
         let (length, data) = decode_options(rest, *b"GMO ", MQGMO_LENGTH)?;
         let data = data
             .get(..length)
             .ok_or_else(|| protocol_error("a got message shorter than its length"))?;
-        self.in_unit = true;
+        self.unit = Some(Box::from(as_got));
         Ok(Some((descriptor, data.to_vec())))
     }
 
@@ -286,13 +323,13 @@ impl Client {
     /// neither committed nor backed out.
     #[must_use]
     pub const fn in_unit(&self) -> bool {
-        self.in_unit
+        self.unit.is_some()
     }
 
     fn settle(&mut self, kind: u8) -> Result<()> {
         let reply = self.call(kind, ApiHeader::call(0).encode().to_vec())?;
         judge(&ApiHeader::decode(&reply.body)?.0)?;
-        self.in_unit = false;
+        self.unit = None;
         Ok(())
     }
 

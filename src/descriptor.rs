@@ -14,7 +14,7 @@ use transport::error::{Result, protocol_error};
 
 use crate::segment::{be32_at, cut_short};
 
-const MQMD_LENGTH: usize = 324;
+pub const MQMD_LENGTH: usize = 324;
 pub const MQPMO_LENGTH: usize = 128;
 pub const MQGMO_LENGTH: usize = 72;
 const MQOD_LENGTH: usize = 168;
@@ -35,6 +35,16 @@ pub const GET_FAIL_IF_QUIESCING: u32 = 0x0000_2000;
 /// interval, and a message put meanwhile is got at once; `2033` comes only
 /// once the interval is over.
 pub const GET_WAIT: u32 = 0x0000_0001;
+/// `MQPMO_SYNCPOINT`: the put is part of the connection's unit of work, and
+/// the message is on its queue only when it is committed.
+pub const PUT_SYNCPOINT: u32 = 0x0000_0002;
+/// `MQPMO_FAIL_IF_QUIESCING`.
+pub const PUT_FAIL_IF_QUIESCING: u32 = 0x0000_2000;
+/// `MQPER_PERSISTENT`: the queue manager logs the message before it answers
+/// the put, and a restart keeps it.
+const PERSISTENT: u32 = 1;
+/// `MQPER_NOT_PERSISTENT`: a restart loses it.
+const NOT_PERSISTENT: u32 = 0;
 /// `MQMT_DATAGRAM`.
 const DATAGRAM: u32 = 8;
 /// The level of the format and protocol this crate speaks.
@@ -107,6 +117,9 @@ pub fn message_id_of(key: &str) -> [u8; 24] {
 /// The message descriptor, `MQMD` version 1.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MessageDescriptor {
+    /// `Persistence`: `MQPER_PERSISTENT` where true, `MQPER_NOT_PERSISTENT`
+    /// where not, never the queue's own default.
+    pub persistent: bool,
     pub message_id: [u8; 24],
     pub correlation_id: [u8; 24],
     pub format: String,
@@ -117,10 +130,11 @@ pub struct MessageDescriptor {
 }
 
 impl MessageDescriptor {
-    /// A datagram with no id yet, the queue manager assigns one.
+    /// A persistent datagram with no id yet, the queue manager assigns one.
     #[must_use]
     pub fn datagram(put_application: &str) -> Self {
         Self {
+            persistent: true,
             message_id: [0; 24],
             correlation_id: [0; 24],
             format: String::new(),
@@ -155,7 +169,12 @@ impl MessageDescriptor {
         out.extend_from_slice(&u32::from(crate::segment::CCSID).to_be_bytes());
         out.extend(fixed(&self.format, 8));
         out.extend_from_slice(&u32::MAX.to_be_bytes());
-        out.extend_from_slice(&2u32.to_be_bytes());
+        let persistence = if self.persistent {
+            PERSISTENT
+        } else {
+            NOT_PERSISTENT
+        };
+        out.extend_from_slice(&persistence.to_be_bytes());
         out.extend_from_slice(&self.message_id);
         out.extend_from_slice(&self.correlation_id);
         out.extend_from_slice(&0u32.to_be_bytes());
@@ -181,6 +200,7 @@ impl MessageDescriptor {
         let (md, rest) = eyecatcher(bytes, *b"MD  ", MQMD_LENGTH)?;
         Ok((
             Self {
+                persistent: be32_at(md, 44)? == PERSISTENT,
                 message_id: id_at(md, 48)?,
                 correlation_id: id_at(md, 72)?,
                 format: text_of(field(md, 32, 8)?),
@@ -192,14 +212,14 @@ impl MessageDescriptor {
     }
 }
 
-/// The put message options, `MQPMO` version 1, and the data length that
-/// follows them on the wire.
+/// The put message options, `MQPMO` version 1, with `options`, and the data
+/// length that follows them on the wire.
 #[must_use]
-pub fn encode_put_options(resolved_queue: &str, data_length: u32) -> Vec<u8> {
+pub fn encode_put_options(resolved_queue: &str, options: u32, data_length: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(MQPMO_LENGTH + 4);
     out.extend_from_slice(b"PMO ");
     out.extend_from_slice(&1u32.to_be_bytes());
-    out.extend_from_slice(&0x0000_2000u32.to_be_bytes());
+    out.extend_from_slice(&options.to_be_bytes());
     for _ in 0..5 {
         out.extend_from_slice(&0u32.to_be_bytes());
     }
@@ -241,6 +261,14 @@ pub fn decode_options(bytes: &[u8], catcher: [u8; 4], length: usize) -> Result<(
     let declared = be32_at(bytes, length)? as usize;
     // The four bytes are there: the length was just read from them.
     Ok((declared, rest.get(4..).unwrap_or_default()))
+}
+
+/// The options of the put message options at the start of `bytes`.
+///
+/// # Errors
+/// Where the bytes are not put message options.
+pub fn put_options_of(bytes: &[u8]) -> Result<u32> {
+    be32_at(eyecatcher(bytes, *b"PMO ", MQPMO_LENGTH)?.0, 8)
 }
 
 /// The options and the wait interval in milliseconds of the get message
@@ -334,6 +362,7 @@ mod tests {
     fn every_structure_is_its_declared_length_and_reads_back() {
         let mut md = MessageDescriptor::datagram("xmip");
         md.message_id[0] = 0x41;
+        md.persistent = false;
         md.format = "MQSTR".to_string();
         md.user_identifier = "c1".to_string();
         let encoded = md.encode();
@@ -342,7 +371,8 @@ mod tests {
         let (back, rest) = MessageDescriptor::decode(&trailing).expect("md");
         assert_eq!(back, md);
         assert_eq!(rest, b"x");
-        let pmo = encode_put_options("ORDERS", 5);
+        let pmo = encode_put_options("ORDERS", PUT_SYNCPOINT, 5);
+        assert_eq!(put_options_of(&pmo).expect("options"), PUT_SYNCPOINT);
         assert_eq!(pmo.len(), MQPMO_LENGTH + 4);
         assert_eq!(
             decode_options(&pmo, *b"PMO ", MQPMO_LENGTH).expect("pmo").0,

@@ -53,6 +53,18 @@ pub const OUTBOUND_SNI: Setting = Setting {
     applies: Applies::Both,
 };
 
+/// Where a Receive Location puts a message Xmip refused.
+pub const BACKOUT_QUEUE: Setting = Setting {
+    name: "backout_queue",
+    kind: Kind::Text,
+    presence: Presence::Optional,
+    meaning: "The queue a message Xmip refused is put on, in the unit of work that takes it \
+              off its own: the backout requeue queue the queue names (BOQNAME). It keeps the \
+              descriptor it was put with. Taken off the queue and kept nowhere in IBM MQ when \
+              left out.",
+    applies: Applies::Receive,
+};
+
 /// The user the Location's own secret is the password of.
 pub const USER: Setting = Setting {
     name: "user",
@@ -106,6 +118,8 @@ pub const SETTINGS: &Settings = &Settings {
                       (MQGMO_WAIT); zero answers at once.",
             applies: Applies::Receive,
         },
+        transport::PERSISTENT,
+        BACKOUT_QUEUE,
         CIPHER_SPEC,
         transport::TLS_NAME,
         OUTBOUND_SNI,

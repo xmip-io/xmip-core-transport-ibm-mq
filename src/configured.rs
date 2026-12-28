@@ -7,7 +7,7 @@ use transport::error::Result;
 use transport::{Configured, Presenting};
 use xcore::settings::{Read, Settings};
 
-use crate::declaration::{self, CIPHER_SPEC, DEFAULT_WAIT, USER};
+use crate::declaration::{self, BACKOUT_QUEUE, CIPHER_SPEC, DEFAULT_WAIT, USER};
 use crate::{IbmMqTransport, Protection};
 
 impl Configured for IbmMqTransport {
@@ -42,6 +42,8 @@ impl Configured for IbmMqTransport {
         )
         .on_channel(channel)
         .waiting(settings.optional_duration("wait").unwrap_or(DEFAULT_WAIT))
+        .setting_aside(settings.optional_text(BACKOUT_QUEUE.name))
+        .persisting(transport::configured::persistent(settings))
         .protected(protection))
     }
 
@@ -93,7 +95,7 @@ mod tests {
     use crate::declaration::DEFAULT_CHANNEL;
     use std::time::Duration;
     use transport::{Transport, socket};
-    use xcore::settings::{Applies, given};
+    use xcore::settings::{Applies, Given, given};
 
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
@@ -114,13 +116,17 @@ mod tests {
         assert_eq!(built.channel, DEFAULT_CHANNEL);
         assert_eq!(built.timeout, Some(secs(15)));
         assert_eq!(built.wait, DEFAULT_WAIT);
+        assert_eq!(built.backout_queue, None);
         let waits = [
             receiving[0].clone(),
             receiving[1].clone(),
             given("wait", "250ms"),
+            given("backout_queue", "ORDERS.BACKOUT"),
         ];
         let waiting = IbmMqTransport::open("mq.example:1414", Applies::Receive, &waits);
-        assert_eq!(waiting.expect("built").wait, Duration::from_millis(250));
+        let waiting = waiting.expect("built");
+        assert_eq!(waiting.wait, Duration::from_millis(250));
+        assert_eq!(waiting.backout_queue.as_deref(), Some("ORDERS.BACKOUT"));
         let Err(refused) = IbmMqTransport::open("mq.example:1414", Applies::Send, &waits[1..2])
         else {
             panic!("a Send Location's queue manager is required");
@@ -135,6 +141,31 @@ mod tests {
             panic!("a Send Location's queue is required");
         };
         assert!(refused.message.contains("\"queue\""), "{}", refused.message);
+    }
+
+    #[test]
+    fn a_put_is_persistent_unless_the_location_says_not() {
+        for persistent in [true, false] {
+            let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("binding");
+            let near = std::thread::spawn(move || {
+                let mut settings = vec![
+                    given("queue_manager", "QM1"),
+                    given("queue", "ORDERS"),
+                    given("timeout", "2s"),
+                ];
+                if !persistent {
+                    settings.push(("persistent".to_string(), Given::Boolean(false)));
+                }
+                IbmMqTransport::open(&address, Applies::Send, &settings)?.send("", b"order")
+            });
+            let mut session = QueueManager::new("QM1")
+                .with_queue("ORDERS")
+                .accept(&listener, Some(secs(2)))
+                .expect("accepting");
+            session.next_put().expect("put").expect("one");
+            near.join().expect("thread").expect("sent");
+            assert_eq!(session.persistent(), [persistent]);
+        }
     }
 
     #[test]

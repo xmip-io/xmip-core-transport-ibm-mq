@@ -15,6 +15,8 @@
 //! and password — is its [`Admission`]'s. Persistence, channel exits and
 //! clustering are a queue manager's.
 
+mod unit;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::io::BufReader;
 use std::net::TcpListener;
@@ -32,8 +34,9 @@ use crate::client::{
     TOO_BIG, UNKNOWN_OBJECT,
 };
 use crate::descriptor::{
-    GET_SYNCPOINT, GET_WAIT, InitialData, MQPMO_LENGTH, MessageDescriptor, decode_object,
-    decode_options, encode_get_options, fixed, get_options_of, text_of,
+    GET_SYNCPOINT, GET_WAIT, InitialData, MQPMO_LENGTH, MessageDescriptor, PUT_SYNCPOINT,
+    decode_object, decode_options, encode_get_options, fixed, get_options_of, put_options_of,
+    text_of,
 };
 pub use crate::event::Event;
 use crate::segment::{
@@ -134,6 +137,8 @@ impl QueueManager {
             next_handle: 2,
             next_id: 1,
             unit: Vec::new(),
+            uncommitted: Vec::new(),
+            persistent: Vec::new(),
         })
     }
 }
@@ -156,6 +161,10 @@ pub struct Session {
     /// What was got under syncpoint and not yet committed: each queue and
     /// message, oldest first.
     unit: Vec<(String, Vec<u8>)>,
+    /// What was put under syncpoint and not yet committed: on its queue at
+    /// the commit, gone where the unit is backed out.
+    uncommitted: Vec<(String, Vec<u8>)>,
+    persistent: Vec<bool>,
 }
 
 impl Session {
@@ -165,6 +174,12 @@ impl Session {
     #[must_use]
     pub fn putting(&self) -> Sender<(String, Vec<u8>)> {
         self.putting.clone()
+    }
+
+    /// Whether each message put was to be kept through a restart.
+    #[must_use]
+    pub fn persistent(&self) -> &[bool] {
+        &self.persistent
     }
 
     /// What `queue` holds now, oldest first.
@@ -214,7 +229,7 @@ impl Session {
             MQPUT => self.put(header.handle, rest),
             MQGET => self.get(header.handle, rest),
             MQCMIT => {
-                self.unit.clear();
+                self.commit();
                 (ApiHeader::call(0).encode().to_vec(), Event::Committed)
             }
             MQBACK => {
@@ -230,7 +245,7 @@ impl Session {
             }
             MQDISC => {
                 // A disconnect commits, as MQ does off z/OS.
-                self.unit.clear();
+                self.commit();
                 (ApiHeader::call(0).encode().to_vec(), Event::Disconnected)
             }
             other => return Err(protocol_error(format!("a {other:#04x} segment"))),
@@ -283,7 +298,10 @@ impl Session {
         let Ok((mut descriptor, rest)) = MessageDescriptor::decode(body) else {
             return refused(HANDLE_ERROR, handle);
         };
-        let Ok((length, data)) = decode_options(rest, *b"PMO ", MQPMO_LENGTH) else {
+        let (Ok(options), Ok((length, data))) = (
+            put_options_of(rest),
+            decode_options(rest, *b"PMO ", MQPMO_LENGTH),
+        ) else {
             return refused(HANDLE_ERROR, handle);
         };
         let carried = length <= self.manager.max_message as usize;
@@ -295,9 +313,13 @@ impl Session {
         if descriptor.message_id == [0; 24] {
             descriptor.message_id = self.message_id();
         }
+        self.persistent.push(descriptor.persistent);
         let bytes = data.to_vec();
-        if let Some(held) = self.manager.queues.get_mut(&queue) {
-            held.push_back(bytes.clone());
+        let landing = (queue.clone(), bytes.clone());
+        if options & PUT_SYNCPOINT == 0 {
+            self.arrived(landing);
+        } else {
+            self.uncommitted.push(landing);
         }
         let origin = format!(
             "ibm-mq://{}/{queue}?msgid={}",
@@ -356,36 +378,6 @@ impl Session {
             self.unit.push((queue.clone(), bytes));
         }
         (reply, Event::Got(queue))
-    }
-
-    /// A message another application put, at the back of its queue.
-    fn arrived(&mut self, (queue, bytes): (String, Vec<u8>)) {
-        if let Some(held) = self.manager.queues.get_mut(&queue) {
-            held.push_back(bytes);
-        }
-    }
-
-    /// Every message of the open unit of work back at the front of its
-    /// queue, in the order it was got.
-    fn back_out(&mut self) {
-        for (queue, bytes) in self.unit.drain(..).rev() {
-            if let Some(held) = self.manager.queues.get_mut(&queue) {
-                held.push_front(bytes);
-            }
-        }
-    }
-
-    /// `AMQ `, the queue manager's name, and a number no message here
-    /// shares.
-    fn message_id(&mut self) -> [u8; 24] {
-        let mut id = [0u8; 24];
-        id[0..4].copy_from_slice(b"AMQ ");
-        for (slot, byte) in id[4..12].iter_mut().zip(fixed(&self.manager.name, 8)) {
-            *slot = byte;
-        }
-        id[20..24].copy_from_slice(&self.next_id.to_be_bytes());
-        self.next_id = self.next_id.wrapping_add(1);
-        id
     }
 }
 
